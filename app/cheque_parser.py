@@ -12,7 +12,7 @@ def extract_account_number(text: str):
     raw = text.upper()
     lines = [l.strip() for l in raw.split("\n") if l.strip()]
 
-    # -----------------------------
+    # ------------------------
     # 1. Strong anchored detection
     # -----------------------------
     anchor_regex = re.compile(
