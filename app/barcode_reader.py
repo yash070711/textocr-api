@@ -2,7 +2,8 @@
 
 import cv2
 import numpy as np
-import zxingcpp
+from PIL import Image
+from pyzbar.pyzbar import decode
 
 
 class BarcodeReader:
@@ -13,11 +14,22 @@ class BarcodeReader:
     # -----------------------------
     # Public API
     # -----------------------------
-    def read(self, image_path: str) -> list[dict]:
-        image = cv2.imread(image_path)
-        if image is None:
-            return []
+    def read(self, image_input) -> list[dict]:
+        """
+        Accepts file path or PIL.Image object
+        Returns a list of barcodes as dicts: {"type": TYPE, "value": VALUE}
+        """
+        # Load image
+        if isinstance(image_input, str):
+            image = cv2.imread(image_input)
+            if image is None:
+                return []
+        elif isinstance(image_input, Image.Image):
+            image = cv2.cvtColor(np.array(image_input), cv2.COLOR_RGB2BGR)
+        else:
+            raise ValueError("image_input must be file path or PIL.Image object")
 
+        # Preprocessing
         image = self._upscale(image, 2.0)
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         enhanced = self._enhance(gray)
@@ -30,7 +42,6 @@ class BarcodeReader:
 
         # 2. Try detected regions
         boxes = self._detect_regions(enhanced)
-
         for x, y, w, h in boxes:
             roi = image[y:y+h, x:x+w]
             results += self._multi_pass_decode(roi)
@@ -38,23 +49,19 @@ class BarcodeReader:
         return self._deduplicate(results)
 
     # -----------------------------
-    # ZXing decode
+    # pyzbar decode
     # -----------------------------
     def _decode(self, img) -> list[dict]:
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb)
         found = []
 
-        try:
-            barcodes = zxingcpp.read_barcodes(rgb)
-            for b in barcodes:
-                if b.text:
-                    found.append({
-                        "type": str(b.format),
-                        "value": b.text
-                    })
-        except:
-            pass
-
+        decoded_objs = decode(pil_img)
+        for obj in decoded_objs:
+            found.append({
+                "type": obj.type,
+                "value": obj.data.decode("utf-8")
+            })
         return found
 
     # -----------------------------
@@ -62,18 +69,15 @@ class BarcodeReader:
     # -----------------------------
     def _multi_pass_decode(self, roi):
         results = []
-
         for scale in self.scales:
             scaled = self._upscale(roi, scale)
-
             for angle in self.angles:
                 rotated = self._rotate(scaled, angle)
                 results += self._decode(rotated)
-
         return results
 
     # -----------------------------
-    # Preprocessing
+    # Preprocessing helpers
     # -----------------------------
     def _upscale(self, img, factor):
         return cv2.resize(img, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC)
@@ -99,7 +103,7 @@ class BarcodeReader:
         return sharp
 
     # -----------------------------
-    # Region proposal (barcode-like)
+    # Region proposal
     # -----------------------------
     def _detect_regions(self, gray):
         gradX = cv2.Sobel(gray, cv2.CV_32F, 1, 0)
@@ -125,15 +129,13 @@ class BarcodeReader:
         return boxes
 
     # -----------------------------
-    # Cleanup
+    # Cleanup duplicates
     # -----------------------------
     def _deduplicate(self, results):
         seen = set()
         unique = []
-
         for r in results:
             if r["value"] not in seen:
                 seen.add(r["value"])
                 unique.append(r)
-
         return unique
