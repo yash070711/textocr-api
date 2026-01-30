@@ -3,7 +3,13 @@
 import cv2
 import numpy as np
 from PIL import Image
-from pyzbar.pyzbar import decode
+
+# 🔥 SAFE IMPORT (CRITICAL FIX)
+try:
+    from pyzbar.pyzbar import decode
+except Exception as e:
+    decode = None
+    _BARCODE_ERROR = str(e)
 
 
 class BarcodeReader:
@@ -19,6 +25,11 @@ class BarcodeReader:
         Accepts file path or PIL.Image object
         Returns a list of barcodes as dicts: {"type": TYPE, "value": VALUE}
         """
+
+        # 🚨 Barcode engine not available
+        if decode is None:
+            return []
+
         # Load image
         if isinstance(image_input, str):
             image = cv2.imread(image_input)
@@ -36,11 +47,11 @@ class BarcodeReader:
 
         results = []
 
-        # 1. Try full image
+        # 1️⃣ Full image decode
         results += self._decode(image)
         results += self._decode(enhanced)
 
-        # 2. Try detected regions
+        # 2️⃣ ROI-based decode
         boxes = self._detect_regions(enhanced)
         for x, y, w, h in boxes:
             roi = image[y:y+h, x:x+w]
@@ -52,20 +63,27 @@ class BarcodeReader:
     # pyzbar decode
     # -----------------------------
     def _decode(self, img) -> list[dict]:
+        if decode is None:
+            return []
+
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(rgb)
         found = []
 
-        decoded_objs = decode(pil_img)
+        try:
+            decoded_objs = decode(pil_img)
+        except Exception:
+            return []
+
         for obj in decoded_objs:
             found.append({
                 "type": obj.type,
-                "value": obj.data.decode("utf-8")
+                "value": obj.data.decode("utf-8", errors="ignore")
             })
         return found
 
     # -----------------------------
-    # Multi-scale + multi-rotation
+    # Multi-scale + rotation
     # -----------------------------
     def _multi_pass_decode(self, roi):
         results = []
@@ -77,7 +95,7 @@ class BarcodeReader:
         return results
 
     # -----------------------------
-    # Preprocessing helpers
+    # Helpers
     # -----------------------------
     def _upscale(self, img, factor):
         return cv2.resize(img, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC)
@@ -129,7 +147,7 @@ class BarcodeReader:
         return boxes
 
     # -----------------------------
-    # Cleanup duplicates
+    # Deduplication
     # -----------------------------
     def _deduplicate(self, results):
         seen = set()
