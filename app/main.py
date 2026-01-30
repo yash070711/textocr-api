@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException
 import requests, uuid, os, traceback
-
+import time
 from app.schemas import OcrRequest
 from app.ocr_engine import extract_text
 from app.cheque_parser import parse_cheque
@@ -9,10 +9,10 @@ from app.barcode_reader import BarcodeReader
 from app.pdf_utils import pdf_to_images
 from app.pdf_utils import download_file
 from app.schemas import OcrRequest
-
+from app.payment_proof_parser import parse_payment_proof
+from app.image_preprocess import preprocess_image
 from app.pdf_utils import download_file, pdf_to_images
-from fastapi import HTTPException
-from fastapi import HTTPException
+
 app = FastAPI()
 
 barcode_reader = BarcodeReader()
@@ -66,21 +66,45 @@ def run_ocr(filename: str):
 def is_passbook_complete(data: dict) -> bool:
     required = ["account_number", "ifsc", "account_holder_name"]
     return all(data.get(k) for k in required)
+# def run_passbook_ocr_fast(filename: str):
+#     if filename.lower().endswith(".pdf"):
+#         pages = pdf_to_images(filename)
+
+#         # Only take first page (header is always here)
+#         first_page = next(pages)
+
+#         lines = extract_text(first_page)
+
+#         return parse_passbook(lines)
+
+#     else:
+#         lines = extract_text(filename)
+#         return parse_passbook(lines)
 def run_passbook_ocr_fast(filename: str):
+    t0 = time.time()
+
     if filename.lower().endswith(".pdf"):
-        pages = pdf_to_images(filename)
+        pages = pdf_to_images(filename, max_pages=1)
+        print("⏱ pdf_to_images:", round(time.time() - t0, 2), "s")
 
-        # Only take first page (header is always here)
-        first_page = next(pages)
+        t1 = time.time()
+        first_page = pages[0]
 
-        lines = extract_text(first_page)
+        lines = extract_text(first_page, force_deskew=False)
+        print("⏱ extract_text (deskew + OCR):", round(time.time() - t1, 2), "s")
 
-        return parse_passbook(lines)
+        t2 = time.time()
+        parsed = parse_passbook(lines)
+        print("⏱ parse_passbook:", round(time.time() - t2, 4), "s")
+
+        return parsed
 
     else:
-        lines = extract_text(filename)
-        return parse_passbook(lines)
+        t1 = time.time()
+        lines = extract_text(filename, force_deskew=False)
+        print("⏱ extract_text:", round(time.time() - t1, 2), "s")
 
+        return parse_passbook(lines)
 # ----------------------------
 # CHEQUE OCR
 # ----------------------------
@@ -90,12 +114,12 @@ def cheque_ocr(payload: OcrRequest):
 
     try:
         filename = download_file(payload.fileUrl)
-
+        start = time.time()
         lines = run_ocr(filename)
         print("OCR lines:", lines)
 
         parsed = parse_cheque(lines)
-
+        print("⏱ CHEQUE OCR Time:", round(time.time() - start, 2), "seconds")
         return {
             
             "documentname": "cheque",
@@ -120,9 +144,9 @@ def passbook_ocr(payload: OcrRequest):
 
     try:
         filename = download_file(payload.fileUrl)
-
+        start = time.time()
         parsed = run_passbook_ocr_fast(filename)
-
+        print("⏱ PASSBOOK OCR Time:", round(time.time() - start, 2), "seconds")
         return {
          
             "documentname": "passbook",
@@ -179,3 +203,29 @@ def barcode_reader_api(payload: OcrRequest):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+@app.post("/ocr/payment-proof")
+def payment_proof_ocr(payload: OcrRequest):
+    filename = None
+    try:
+        filename = download_file(payload.fileUrl)
+        start = time.time()
+
+        ocr_lines = extract_text(filename)
+        print("OCR lines:", len(ocr_lines))
+
+        parsed = parse_payment_proof(ocr_lines)
+
+        print("⏱ PAYMENT PROOF OCR Time:", round(time.time() - start, 2), "seconds")
+
+        return {
+            "documentname": "payment_proof",
+            "extracted_data": parsed
+        }
+
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(500, "Payment proof OCR failed")
+
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
