@@ -14,7 +14,8 @@ from app.image_preprocess import preprocess_image
 from app.pdf_utils import download_file, pdf_to_images
 
 app = FastAPI()
-
+os.environ["FLAGS_use_mkldnn"] = "0"
+os.environ["OMP_NUM_THREADS"] = "1"
 barcode_reader = BarcodeReader()
 
 def download_file(url: str) -> str:
