@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException
 import requests, uuid, os, traceback
 import time
+import time, os, traceback
 from app.schemas import OcrRequest
 from app.ocr_engine import extract_text
 from app.cheque_parser import parse_cheque
@@ -12,10 +13,18 @@ from app.schemas import OcrRequest
 from app.payment_proof_parser import parse_payment_proof
 from app.image_preprocess import preprocess_image
 from app.pdf_utils import download_file, pdf_to_images
+from app.document_classifier import detect_document_type
+from app.bank_id_parser import parse_bank_id
+from app.hybrid_imei_reader import HybridImeiReader
+
+
+from app.purchase_device_reader import PurchaseDeviceReader
+from app.utils import download_file
+from app.models import OcrRequest
+reader = HybridImeiReader()
 
 app = FastAPI()
-os.environ["FLAGS_use_mkldnn"] = "0"
-os.environ["OMP_NUM_THREADS"] = "1"
+
 barcode_reader = BarcodeReader()
 
 def download_file(url: str) -> str:
@@ -106,6 +115,30 @@ def run_passbook_ocr_fast(filename: str):
         print("⏱ extract_text:", round(time.time() - t1, 2), "s")
 
         return parse_passbook(lines)
+def normalize_ocr_lines(ocr_result):
+    """
+    Normalize OCR output to list[str]
+    Supports PaddleOCR (list[dict]) and Tesseract (list[str])
+    """
+    if not ocr_result:
+        return []
+
+    first = ocr_result[0]
+
+    # PaddleOCR output → list[dict]
+    if isinstance(first, dict):
+        return [
+            item.get("text", "").strip()
+            for item in ocr_result
+            if isinstance(item, dict) and item.get("text")
+        ]
+
+    # Already list[str]
+    if isinstance(first, str):
+        return [line.strip() for line in ocr_result if line.strip()]
+
+    return []
+
 # ----------------------------
 # CHEQUE OCR
 # ----------------------------
@@ -170,7 +203,6 @@ def passbook_ocr(payload: OcrRequest):
 @app.post("/barcode/read")
 def barcode_reader_api(payload: OcrRequest):
 
-    # Safely read documentname even if not present in schema
     documentname = getattr(payload, "documentname", None)
 
     if documentname and documentname != "barcode":
@@ -181,29 +213,34 @@ def barcode_reader_api(payload: OcrRequest):
 
     try:
         filename = download_file(payload.fileUrl)
-        all_results = []
+
+        final_imei = set()
+        final_sn = set()
 
         if filename.lower().endswith(".pdf"):
             image_paths = pdf_to_images(filename)
-            for img in image_paths:
-                all_results.extend(barcode_reader.read(img))
-        else:
-            all_results = barcode_reader.read(filename)
 
-        # Deduplicate
-        seen = set()
-        unique = []
-        for r in all_results:
-            if r["value"] not in seen:
-                seen.add(r["value"])
-                unique.append(r)
+            for img in image_paths:
+                result = barcode_reader.read(img)
+                final_imei.update(result["imei"])
+                final_sn.update(result["serial_number"])
+
+        else:
+            result = barcode_reader.read(filename)
+            final_imei.update(result["imei"])
+            final_sn.update(result["serial_number"])
 
         return {
-            "barcodes": unique
+            "imei": list(final_imei),
+            "serial_number": list(final_sn)
         }
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+# ----------------------------
+# PAYMENT PROOF OCR 
+# ----------------------------
 @app.post("/ocr/payment-proof")
 def payment_proof_ocr(payload: OcrRequest):
     filename = None
@@ -226,6 +263,104 @@ def payment_proof_ocr(payload: OcrRequest):
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(500, "Payment proof OCR failed")
+
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
+ 
+# ----------------------------
+# BANK ID OCR   
+
+@app.post("/ocr/bank-id")
+def bank_id_ocr(payload: OcrRequest):
+    filename = None
+    try:
+        filename = download_file(payload.fileUrl)
+        start = time.time()
+
+        raw_ocr = extract_text(filename)
+        ocr_lines = normalize_ocr_lines(raw_ocr)
+
+        print("OCR lines:", len(ocr_lines))
+
+        document_type = detect_document_type(" ".join(ocr_lines))
+        parsed = parse_bank_id(ocr_lines)
+
+        print("⏱ BANK ID OCR Time:", round(time.time() - start, 2), "seconds")
+
+        return {
+            "documentname": "bank_id",
+            "document_type": document_type,
+            "extracted_data": parsed,
+        }
+
+    except Exception:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail="Bank ID OCR failed")
+
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
+
+# ----------------------------
+# IMEI READER   
+
+@app.post("/ocr/imei")
+def read_imei(payload: OcrRequest):
+
+    filename = None
+
+    try:
+        filename = download_file(payload.fileUrl)
+
+        start = time.time()
+
+        result = reader.read(filename)
+
+        print("⏱ IMEI Read Time:", round(time.time() - start, 2), "seconds")
+
+        return {
+            "documentname": "imei",
+            "extracted_data": result
+        }
+
+    except Exception:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail="IMEI extraction failed")
+
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
+            from fastapi import HTTPException
+
+
+reader = PurchaseDeviceReader()
+@app.post("/ocr/purchase-device")
+def read_purchase_device(payload: OcrRequest):
+
+    filename = None
+
+    try:
+        filename = download_file(payload.fileUrl)
+
+        start = time.time()
+
+        result = reader.read(filename)
+
+        print("⏱ Purchase Device Read Time:",
+              round(time.time() - start, 2), "seconds")
+
+        return {
+            "documentname": "purchase_device",
+            "extracted_data": result
+        }
+
+    except Exception:
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500,
+            detail="Purchase device extraction failed"
+        )
 
     finally:
         if filename and os.path.exists(filename):
