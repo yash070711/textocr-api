@@ -16,8 +16,7 @@ from app.pdf_utils import download_file, pdf_to_images
 from app.document_classifier import detect_document_type
 from app.bank_id_parser import parse_bank_id
 from app.hybrid_imei_reader import HybridImeiReader
-
-
+from app.oppo_invoice import parse_oppo_invoice
 from app.purchase_device_reader import PurchaseDeviceReader
 from app.utils import download_file
 from app.models import OcrRequest
@@ -148,12 +147,12 @@ def cheque_ocr(payload: OcrRequest):
 
     try:
         filename = download_file(payload.fileUrl)
-        start = time.time()
+
         lines = run_ocr(filename)
-        print("OCR lines:", lines)
+
 
         parsed = parse_cheque(lines)
-        print("⏱ CHEQUE OCR Time:", round(time.time() - start, 2), "seconds")
+
         return {
             
             "documentname": "cheque",
@@ -178,9 +177,9 @@ def passbook_ocr(payload: OcrRequest):
 
     try:
         filename = download_file(payload.fileUrl)
-        start = time.time()
+
         parsed = run_passbook_ocr_fast(filename)
-        print("⏱ PASSBOOK OCR Time:", round(time.time() - start, 2), "seconds")
+
         return {
          
             "documentname": "passbook",
@@ -246,14 +245,14 @@ def payment_proof_ocr(payload: OcrRequest):
     filename = None
     try:
         filename = download_file(payload.fileUrl)
-        start = time.time()
+
 
         ocr_lines = extract_text(filename)
-        print("OCR lines:", len(ocr_lines))
+
 
         parsed = parse_payment_proof(ocr_lines)
 
-        print("⏱ PAYMENT PROOF OCR Time:", round(time.time() - start, 2), "seconds")
+
 
         return {
             "documentname": "payment_proof",
@@ -313,11 +312,11 @@ def read_imei(payload: OcrRequest):
     try:
         filename = download_file(payload.fileUrl)
 
-        start = time.time()
+ 
 
         result = reader.read(filename)
 
-        print("⏱ IMEI Read Time:", round(time.time() - start, 2), "seconds")
+     
 
         return {
             "documentname": "imei",
@@ -335,6 +334,11 @@ def read_imei(payload: OcrRequest):
 
 
 reader = PurchaseDeviceReader()
+
+# ----------------------------
+# PURCHASE DEVICE READER   
+# ----------------------------
+
 @app.post("/ocr/purchase-device")
 def read_purchase_device(payload: OcrRequest):
 
@@ -343,12 +347,11 @@ def read_purchase_device(payload: OcrRequest):
     try:
         filename = download_file(payload.fileUrl)
 
-        start = time.time()
+
 
         result = reader.read(filename)
 
-        print("⏱ Purchase Device Read Time:",
-              round(time.time() - start, 2), "seconds")
+      
 
         return {
             "documentname": "purchase_device",
@@ -360,6 +363,33 @@ def read_purchase_device(payload: OcrRequest):
         raise HTTPException(
             status_code=500,
             detail="Purchase device extraction failed"
+        )
+
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
+
+# ----------------------------
+# OPPO INVOICE PARSER
+
+@app.post("/invoice/oppo")
+def read_oppo_invoice(payload: OcrRequest):
+    filename = None
+
+    try:
+        filename = download_file(payload.fileUrl)
+        data = parse_oppo_invoice(filename)
+
+        return {
+            "documentname": "oppo_invoice",
+            "extracted_data": data
+        }
+
+    except Exception:
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500,
+            detail="OPPO invoice parsing failed"
         )
 
     finally:

@@ -1,6 +1,7 @@
 import re
 
 def parse_payment_proof(ocr_lines):
+
     texts = [x["text"] for x in ocr_lines if x.get("text")]
     raw = "\n".join(texts).upper()
 
@@ -42,18 +43,29 @@ def parse_payment_proof(ocr_lines):
 
     # ------------------ Amount (LABEL + SYMBOL)
     m = re.search(r'₹\s*([\d,]+(?:\.\d+)?)', raw)
+
     if m:
-        result["amount"] = float(m.group(1).replace(",", ""))
+        amt = m.group(1)
+        amt = amt.replace(",", "").strip()
+        result["amount"] = float(amt)
+
     else:
         for i, line in enumerate(texts):
+
             if line.strip().upper() == "AMOUNT" and i + 1 < len(texts):
-                m2 = re.search(r'\d+(?:\.\d+)?', texts[i + 1])
+
+                nxt = texts[i + 1]
+                nxt = nxt.replace("₹", "").replace(",", "").strip()
+
+                m2 = re.search(r'\d+(?:\.\d+)?', nxt)
+
                 if m2:
                     result["amount"] = float(m2.group())
                     break
 
-    # ------------------ Payee UPI ID (FIXED ✅ same-line + next-line)
+    # ------------------ Payee UPI ID
     for i, line in enumerate(texts):
+
         if line.strip().upper() == "TO UPI ID":
             if i + 1 < len(texts):
                 m = re.search(r'[a-z0-9.\-_]+@[a-z]{3,}', texts[i + 1].lower())
@@ -69,6 +81,7 @@ def parse_payment_proof(ocr_lines):
 
     # ------------------ Payer UPI ID
     for i, line in enumerate(texts):
+
         if line.strip().upper() == "FROM UPI ID" and i + 1 < len(texts):
             m = re.search(r'[a-z0-9.\-_]+@[a-z]{3,}', texts[i + 1].lower())
             if m:
@@ -80,16 +93,17 @@ def parse_payment_proof(ocr_lines):
     if m:
         result["payer_account"] = m.group(0)
 
-    # ------------------ Payee Name (FIXED ✅)
-    # Case 1: "To" → next line
+    # ------------------ Payee Name
     for i, line in enumerate(texts):
+
         if line.strip().upper() == "TO" and i + 1 < len(texts):
             nxt = texts[i + 1].strip()
+
             if nxt and "UPI" not in nxt.upper() and not re.search(r'@', nxt):
                 result["payee_name"] = nxt.title()
                 break
 
-    # Case 2: Company name fallback
+    # Fallback
     if not result["payee_name"]:
         for line in texts:
             if line.isupper() and ("PRIVATE" in line or "LIMITED" in line):
@@ -98,6 +112,7 @@ def parse_payment_proof(ocr_lines):
 
     # ------------------ Remarks
     for i, line in enumerate(texts):
+
         if line.strip().upper() == "REMARKS" and i + 1 < len(texts):
             result["remarks"] = texts[i + 1].title()
             break
