@@ -94,24 +94,24 @@ def run_passbook_ocr_fast(filename: str):
 
     if filename.lower().endswith(".pdf"):
         pages = pdf_to_images(filename, max_pages=1)
-        print("⏱ pdf_to_images:", round(time.time() - t0, 2), "s")
+      #  print("⏱ pdf_to_images:", round(time.time() - t0, 2), "s")
 
         t1 = time.time()
         first_page = pages[0]
 
         lines = extract_text(first_page, force_deskew=False)
-        print("⏱ extract_text (deskew + OCR):", round(time.time() - t1, 2), "s")
+     #   print("⏱ extract_text (deskew + OCR):", round(time.time() - t1, 2), "s")
 
         t2 = time.time()
         parsed = parse_passbook(lines)
-        print("⏱ parse_passbook:", round(time.time() - t2, 4), "s")
+      #  print("⏱ parse_passbook:", round(time.time() - t2, 4), "s")
 
         return parsed
 
     else:
         t1 = time.time()
         lines = extract_text(filename, force_deskew=False)
-        print("⏱ extract_text:", round(time.time() - t1, 2), "s")
+      #  print("⏱ extract_text:", round(time.time() - t1, 2), "s")
 
         return parse_passbook(lines)
 def normalize_ocr_lines(ocr_result):
@@ -280,12 +280,12 @@ def bank_id_ocr(payload: OcrRequest):
         raw_ocr = extract_text(filename)
         ocr_lines = normalize_ocr_lines(raw_ocr)
 
-        print("OCR lines:", len(ocr_lines))
+      #  print("OCR lines:", len(ocr_lines))
 
         document_type = detect_document_type(" ".join(ocr_lines))
         parsed = parse_bank_id(ocr_lines)
 
-        print("⏱ BANK ID OCR Time:", round(time.time() - start, 2), "seconds")
+      #  print("⏱ BANK ID OCR Time:", round(time.time() - start, 2), "seconds")
 
         return {
             "documentname": "bank_id",
