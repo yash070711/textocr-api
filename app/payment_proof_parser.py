@@ -97,7 +97,13 @@ def parse_payment_proof(ocr_lines):
             if nxt and "UPI" not in nxt.upper() and not re.search(r'@', nxt):
                 result["payee_name"] = nxt.title()
                 break
-
+    # ------------------ Payee UPI ID (NEW FIX)
+    for line in texts:
+     if "TO UPI ID" in line.upper():
+        m = re.search(r'[a-z0-9.\-_]+@[a-z]{3,}', line.lower())
+        if m:
+            result["payee_upi_id"] = m.group()
+            break
     # Fallback payee
     if not result["payee_name"]:
         for line in texts:
