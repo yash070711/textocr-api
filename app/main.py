@@ -23,6 +23,8 @@ from app.oppo_invoice import parse_oppo_invoice
 from app.purchase_device_reader import PurchaseDeviceReader
 from app.utils import download_file
 from app.models import OcrRequest
+from app.kyc_parser import parse_kyc
+
 reader = HybridImeiReader()
 
 app = FastAPI()
@@ -431,3 +433,29 @@ def read_samsung_invoice(payload: OcrRequest):
     finally:
         if filename and os.path.exists(filename):
             os.remove(filename)
+
+@app.post("/ocr/kyc")
+def read_kyc(payload: OcrRequest):
+
+    filename = None
+
+    try:
+        filename = download_file(payload.fileUrl)
+
+        img = Image.open(filename).convert("RGB")
+
+        raw_ocr = extract_text_paddle(img)
+        ocr_lines = normalize_ocr_lines(raw_ocr)
+
+        result = parse_kyc(ocr_lines)
+
+        return result
+
+    except Exception:
+        traceback.print_exc()
+        raise HTTPException(500, "KYC extraction failed")
+
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
+   
