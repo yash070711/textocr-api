@@ -37,7 +37,7 @@ def download_file(url: str) -> str:
     r = requests.get(url, headers=headers, timeout=30, allow_redirects=True)
 
     if r.status_code != 200:
-        print("Download failed:", r.status_code)
+      #  print("Download failed:", r.status_code)
         raise HTTPException(400, f"Failed to download file: {r.status_code}")
 
     content_type = r.headers.get("Content-Type", "").lower()
