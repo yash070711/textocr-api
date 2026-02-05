@@ -7,8 +7,11 @@ from app.ocr_engine import extract_text
 from app.cheque_parser import parse_cheque
 from app.passbook_parser import parse_passbook
 from app.barcode_reader import BarcodeReader
+from PIL import Image
 from app.pdf_utils import pdf_to_images
 from app.pdf_utils import download_file
+from app.samsung_invoice import parse_samsung_invoice
+from app.paddle_ocr_engine import extract_text_paddle
 from app.schemas import OcrRequest
 from app.payment_proof_parser import parse_payment_proof
 from app.image_preprocess import preprocess_image
@@ -20,6 +23,8 @@ from app.oppo_invoice import parse_oppo_invoice
 from app.purchase_device_reader import PurchaseDeviceReader
 from app.utils import download_file
 from app.models import OcrRequest
+from app.kyc_parser import parse_kyc
+
 reader = HybridImeiReader()
 
 app = FastAPI()
@@ -395,3 +400,62 @@ def read_oppo_invoice(payload: OcrRequest):
     finally:
         if filename and os.path.exists(filename):
             os.remove(filename)
+
+@app.post("/ocr/samsung-invoice")
+def read_samsung_invoice(payload: OcrRequest):
+
+    filename = None
+
+    try:
+        filename = download_file(payload.fileUrl)
+
+        # ✅ Convert to PIL Image
+        img = Image.open(filename).convert("RGB")
+
+        # OCR
+        ocr_result = extract_text_paddle(img)
+
+        # Parse
+        result = parse_samsung_invoice(ocr_result)
+
+        return {
+            "documentname": "samsung_invoice",
+            "extracted_data": result
+        }
+
+    except Exception:
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500,
+            detail="Samsung invoice extraction failed"
+        )
+
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
+
+@app.post("/ocr/kyc")
+def read_kyc(payload: OcrRequest):
+
+    filename = None
+
+    try:
+        filename = download_file(payload.fileUrl)
+
+        img = Image.open(filename).convert("RGB")
+
+        raw_ocr = extract_text_paddle(img)
+        ocr_lines = normalize_ocr_lines(raw_ocr)
+
+        result = parse_kyc(ocr_lines)
+
+        return result
+
+    except Exception:
+        traceback.print_exc()
+        raise HTTPException(500, "KYC extraction failed")
+
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
+   
