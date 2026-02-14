@@ -4,7 +4,7 @@ import os
 import uuid
 import requests
 import fitz  # PyMuPDF
-
+import pdfplumber   # make sure this import exists at top
 
 def download_file(url) -> str:
     # ✅ Convert HttpUrl → string
@@ -46,3 +46,24 @@ def pdf_to_images(pdf_path: str, dpi: int = 250, max_pages: int = 1):
         image_paths.append(img_path)
 
     return image_paths
+def extract_pdf_text_lines(pdf_path: str):
+
+    lines = []
+
+    try:
+        with pdfplumber.open(pdf_path) as pdf:
+            for page in pdf.pages:
+                text = page.extract_text()
+
+                if not text:
+                    continue
+
+                for line in text.split("\n"):
+                    line = line.strip()
+                    if line:
+                        lines.append({"text": line})
+
+    except Exception as e:
+        print("pdfplumber failed:", e)
+
+    return lines
