@@ -62,7 +62,8 @@ def parse_passbook(ocr_lines=None, file_url=None):
         "ICICI BANK",
         "STATE BANK OF INDIA",
         "AXIS BANK",
-        "INDUSIND BANK"
+        "INDUSIND BANK",
+        "INDIAN OVERSEAS BANK"
     ]
 
     for b in banks:
@@ -109,12 +110,46 @@ def parse_passbook(ocr_lines=None, file_url=None):
                             result["account_number"] = m.group(0)
                             break
 
+    # ✅ STRICT LABEL-BASED FIX
+    if not result["account_number"]:
+        for i, line in enumerate(lines):
+
+            if re.search(r'ACCOUNT\s*NO', line, re.I):
+
+                # same line
+                m = re.search(r'\d{10,18}', line)
+                if m:
+                    result["account_number"] = m.group(0)
+                    break
+
+                # next line
+                if i+1 < len(lines):
+                    m = re.search(r'\d{10,18}', lines[i+1])
+                    if m:
+                        result["account_number"] = m.group(0)
+                        break
+
+                # next 2 lines
+                if i+2 < len(lines):
+                    m = re.search(r'\d{10,18}', lines[i+2])
+                    if m:
+                        result["account_number"] = m.group(0)
+                        break
+
     # =====================================================
     # 4. Branch
     # =====================================================
     m = re.search(r'BRANCH\s*[:\-]?\s*([A-Z\- ]+)', raw)
     if m:
         result["branch"] = m.group(1).title().strip()
+
+    # LABEL-BASED BRANCH FIX
+    if not result["branch"]:
+        for i, line in enumerate(lines):
+            if "BRANCH ADDRESS" in line.upper():
+                if i+1 < len(lines):
+                    result["branch"] = lines[i+1].title()
+                break
 
     # =====================================================
     # 5. CIF
@@ -130,11 +165,28 @@ def parse_passbook(ocr_lines=None, file_url=None):
     for line in lines[:12]:
         if re.fullmatch(r'[A-Z][A-Z\s\.]{5,}', line):
             if not any(x in line for x in [
-                "BANK", "STATEMENT", "ADDRESS",
-                "BRANCH", "IFSC", "MICR"
+                "BANK","STATEMENT","ADDRESS",
+                "BRANCH","IFSC","MICR"
             ]):
                 result["account_holder_name"] = line.title()
                 break
+
+    # LABEL-BASED NAME FIX
+    if not result["account_holder_name"]:
+        for i, line in enumerate(lines):
+
+            if re.search(r'ACCOUNT\s*HOLDER\s*NAME', line, re.I):
+
+                parts = re.split(r':', line)
+                if len(parts) > 1 and parts[1].strip():
+                    result["account_holder_name"] = parts[1].title().strip()
+                    break
+
+                if i+1 < len(lines):
+                    name = lines[i+1].strip()
+                    if not re.search(r'\d', name):
+                        result["account_holder_name"] = name.title()
+                        break
 
     # =====================================================
     # 7. Email
@@ -164,12 +216,14 @@ def parse_passbook(ocr_lines=None, file_url=None):
     capture = False
 
     for line in lines:
-        if "ADDRESS" in line:
+        if "ADDRESS OF CUSTOMER" in line.upper() or "ADDRESS" in line.upper():
             capture = True
             continue
 
         if capture:
-            if any(x in line for x in ["PHONE", "MICR", "IFSC"]):
+            if any(x in line for x in [
+                "PHONE","MICR","IFSC","ACCOUNT","BRANCH CODE"
+            ]):
                 break
             addr.append(line)
 

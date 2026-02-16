@@ -1,32 +1,37 @@
 import re
 
 
+# -------------------------
+# 🧹 CLEAN LINES
+# -------------------------
 def clean_lines(lines):
     cleaned = []
+
     for l in lines:
         l = l.upper().strip()
 
-        # Remove junk characters
-        l = re.sub(r"[^\w\s:/.-]", " ", l)
+        # Remove junk chars but keep useful symbols
+        l = re.sub(r"[^\w\s:/.\-]", " ", l)
         l = re.sub(r"\s+", " ", l)
 
-        if l and len(l) > 2:
+        if l and len(l) > 1:
             cleaned.append(l)
 
     return cleaned
 
 
+# -------------------------
+# 🔍 FIND VALUE GENERIC
+# -------------------------
 def find_value(label_patterns, lines, max_offset=3):
-    """
-    Find value after label (same line or next lines)
-    """
+
     for i, line in enumerate(lines):
 
         for pat in label_patterns:
 
             # SAME LINE
             m = re.search(rf"{pat}\s*[:\-]?\s*(.+)", line)
-            if m:
+            if m and len(m.group(1)) > 1:
                 return m.group(1).strip()
 
             # NEXT LINES
@@ -34,15 +39,18 @@ def find_value(label_patterns, lines, max_offset=3):
                 for j in range(1, max_offset + 1):
                     if i + j < len(lines):
                         val = lines[i + j].strip()
-                        if len(val) > 3:
+                        if len(val) > 2 and not re.search(pat, val):
                             return val
+
     return None
 
 
+# -------------------------
+# 🏦 MAIN PARSER
+# -------------------------
 def parse_bank_id(ocr_lines):
 
     lines = clean_lines(ocr_lines)
-
     raw_text = "\n".join(lines)
     full_text = " ".join(lines)
 
@@ -65,64 +73,64 @@ def parse_bank_id(ocr_lines):
     # -------------------------
     # 🏦 BANK NAME
     # -------------------------
-    banks = [
-        "STATE BANK OF INDIA",
-        "UNION BANK OF INDIA",
-        "CENTRAL BANK OF INDIA",
-        "BANK OF INDIA",
-        "INDUSIND BANK",
-        "HDFC BANK",
-        "ICICI BANK",
-    ]
-
-    for b in banks:
-        if b in full_text:
-            result["bank_name"] = b
-            break
+    if "SBI" in full_text or "STATE BANK OF INDIA" in full_text:
+        result["bank_name"] = "STATE BANK OF INDIA"
 
     # -------------------------
-    # 👤 CUSTOMER NAME
+    # 👤 NAME (FIRST + LAST)
     # -------------------------
-    name = find_value([r"\bNAME\b"], lines)
+    first = None
+    last = None
 
-    if name and not re.search(r"BANK|BRANCH|IFSC", name):
-        result["customer_name"] = name
+    for i, line in enumerate(lines):
+
+        if line == "FIRST" and i + 1 < len(lines):
+            first = lines[i + 1]
+
+        if line == "LAST" and i + 1 < len(lines):
+            last = lines[i + 1]
+
+    if first or last:
+        result["customer_name"] = f"{first or ''} {last or ''}".strip()
 
     # -------------------------
-    # 👨‍👩‍👧 FATHER / SPOUSE
+    # 👨‍👩‍👧 FATHER/SPOUSE
     # -------------------------
     for line in lines:
-        if re.search(r"\b(S/O|W/O|D/O|HUSBAND|FATHER)\b", line):
+        if re.search(r"\b(S/O|W/O|D/O|FATHER|HUSBAND)\b", line):
             result["father_spouse_name"] = line
             break
 
     # -------------------------
-    # 💳 ACCOUNT NUMBER
+    # 💳 ACCOUNT NUMBER (STRICT)
     # -------------------------
-    acc = find_value(
-        [r"ACCOUNT\s*NUMBER", r"A/C\s*NO", r"ACCOUNT\s*NO"],
-        lines
-    )
+    account_number = None
 
-    if acc:
-        m = re.search(r"\d{9,18}", acc)
-        if m:
-            result["account_number"] = m.group(0)
+    for i, line in enumerate(lines):
+        if "ACCOUNT" in line:
 
-    # Fallback global search
-    if not result["account_number"]:
-        m = re.search(r"\b\d{10,18}\b", full_text)
-        if m:
-            result["account_number"] = m.group(0)
+            # Look next lines for digits
+            for j in range(1, 4):
+                if i + j < len(lines):
+                    m = re.search(r"\d{9,18}", lines[i + j])
+                    if m:
+                        account_number = m.group(0)
+                        break
+
+    result["account_number"] = account_number
 
     # -------------------------
-    # 🆔 CIF
+    # 🆔 CIF NUMBER (STRICT)
     # -------------------------
-    cif = find_value([r"CIF"], lines)
-    if cif:
-        m = re.search(r"\d{6,15}", cif)
-        if m:
-            result["cif_number"] = m.group(0)
+    for i, line in enumerate(lines):
+        if "CIF" in line:
+
+            for j in range(1, 4):
+                if i + j < len(lines):
+                    m = re.search(r"\d{6,15}", lines[i + j])
+                    if m:
+                        result["cif_number"] = m.group(0)
+                        break
 
     # -------------------------
     # 🏦 IFSC
@@ -146,7 +154,7 @@ def parse_bank_id(ocr_lines):
         result["mobile"] = m.group(0)
 
     # -------------------------
-    # 🏠 ADDRESS BLOCK
+    # 🏠 ADDRESS
     # -------------------------
     addr_lines = []
     capture = False
@@ -158,7 +166,7 @@ def parse_bank_id(ocr_lines):
             continue
 
         if capture:
-            if re.search(r"PIN|DIST|MOBILE|IFSC", line):
+            if re.search(r"PIN|DIST|IFSC|MOBILE", line):
                 break
             addr_lines.append(line)
 
@@ -181,15 +189,18 @@ def parse_bank_id(ocr_lines):
         result["pincode"] = m.group(0)
 
     # -------------------------
-    # 🧑‍💼 KO / BC DETAILS
+    # 🧑‍💼 KO NAME
     # -------------------------
     result["ko_name"] = find_value(
-        [r"BC\s*NAME", r"KO\s*NAME"],
+        [r"KO\s*NAME", r"BC\s*NAME"],
         lines
     )
 
+    # -------------------------
+    # 📍 KO LOCATION
+    # -------------------------
     result["ko_location"] = find_value(
-        [r"BC\s*LOCATION", r"KO\s*LOCATION"],
+        [r"KO\s*LOCATION", r"BC\s*LOCATION"],
         lines
     )
 
