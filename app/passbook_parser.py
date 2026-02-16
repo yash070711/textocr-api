@@ -12,8 +12,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
 
         if pdf_lines:
             ocr_lines = pdf_lines
-        else:
-            print("⚠️ pdfplumber found no text, using OCR fallback")
+      
 
     if not ocr_lines:
         raise ValueError("No OCR lines provided")
@@ -70,7 +69,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
         for pattern in patterns:
             if pattern in raw:
                 result["bank_name"] = bank_name.title()
-                print(f"✅ Bank detected: {result['bank_name']}")
+             
                 break
         if result["bank_name"]:
             break
@@ -83,7 +82,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
     # In SBI passbooks, CIF appears right after "MOP: SINGLE" or similar
     # and Account Number appears after "A/c Opening Dt"
     if "STATE BANK OF INDIA" in raw or "SBIN" in raw:
-        print("🏦 Detected SBI passbook - using positional extraction")
+
         
         for i, line in enumerate(lines):
             # Look for MOP indicator - CIF usually follows
@@ -95,7 +94,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                         if m and not result["cif_number"]:
                             result["cif_number"] = m.group(0)
                             result["customer_id"] = m.group(0)
-                            print(f"✅ SBI CIF found after MOP: {result['cif_number']}")
+     
                             break
             
             # Look for A/c Opening - Account number usually follows
@@ -108,7 +107,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                             # Make sure it's not the CIF we just found
                             if not result.get("cif_number") or m.group(0) != result["cif_number"]:
                                 result["account_number"] = m.group(0)
-                                print(f"✅ SBI Account found after Opening Date: {result['account_number']}")
+
                                 break
     
     # Original pattern
@@ -118,7 +117,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
             result["cif_number"] = m.group(2)
             result["customer_id"] = m.group(2)
 
-    # ✅ ENHANCED: Label-based CIF extraction for various formats
+
     if not result["cif_number"]:
         for i, line in enumerate(lines):
             # Look for "CIF Number" or "Customer ID" labels
@@ -128,7 +127,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                 if m:
                     result["cif_number"] = m.group(0)
                     result["customer_id"] = m.group(0)
-                    print(f"✅ CIF extracted (same line): {result['cif_number']}")
+
                     break
                 # Check next line
                 if i+1 < len(lines):
@@ -136,7 +135,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                     if m:
                         result["cif_number"] = m.group(0)
                         result["customer_id"] = m.group(0)
-                        print(f"✅ CIF extracted (next line): {result['cif_number']}")
+
                         break
 
     # ✅ ADDITIONAL: Check for standalone CIF in structured format
@@ -148,7 +147,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                     if m:
                         result["cif_number"] = m.group(0)
                         result["customer_id"] = m.group(0)
-                        print(f"✅ CIF extracted (standalone): {result['cif_number']}")
+
                         break
 
     # =====================================================
@@ -164,14 +163,14 @@ def parse_passbook(ocr_lines=None, file_url=None):
                 m = re.search(r'\d{10,18}', parts[-1])
                 if m:
                     result["account_number"] = m.group(0)
-                    print(f"✅ Account extracted (same line with delimiter): {result['account_number']}")
+     
                     break
             
             # Check same line without delimiter
             m = re.search(r'\d{10,18}', line)
             if m:
                 result["account_number"] = m.group(0)
-                print(f"✅ Account extracted (same line): {result['account_number']}")
+
                 break
             
             # Check next line
@@ -179,7 +178,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                 m = re.search(r'\d{10,18}', lines[i+1])
                 if m:
                     result["account_number"] = m.group(0)
-                    print(f"✅ Account extracted (next line after label): {result['account_number']}")
+        
                     break
 
     # PRIORITY 2: Pattern matching on raw text
@@ -195,7 +194,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
             m = re.search(pat, raw)
             if m:
                 result["account_number"] = m.group(m.lastindex)
-                print(f"✅ Account extracted (pattern match): {result['account_number']}")
+
                 break
 
     # FALLBACK 1: "ACCOUNT" followed by number on next line
@@ -205,7 +204,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                 m = re.search(r'\d{9,18}', lines[i + 1])
                 if m:
                     result["account_number"] = m.group(0)
-                    print(f"✅ Account extracted (fallback 1): {result['account_number']}")
+
                     break
 
     # FALLBACK 2: "A/C" or "ACCOUNT" with "NO" 
@@ -218,7 +217,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                         m = re.search(r'\d{9,18}', candidate)
                         if m:
                             result["account_number"] = m.group(0)
-                            print(f"✅ Account extracted (fallback 2): {result['account_number']}")
+  
                             break
                 if result["account_number"]:
                     break
@@ -233,13 +232,13 @@ def parse_passbook(ocr_lines=None, file_url=None):
         m = re.search(r'(ACB|BRANCH:)\s*([A-Z\s]+)', raw)
         if m:
             result["branch"] = m.group(2).strip().title()
-            print(f"✅ SBI Branch found: {result['branch']}")
+
         
         if not result["branch"]:
             m = re.search(r'AT\s*&\s*PO\s*:\s*([A-Z\s]+)', raw)
             if m:
                 result["branch"] = m.group(1).strip().title()
-                print(f"✅ SBI Branch found (AT & PO): {result['branch']}")
+
     
     # General pattern
     if not result["branch"]:
@@ -272,7 +271,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                     name_candidate = re.sub(r'\bMD\.?\s*', '', name_candidate, flags=re.I)
                     if len(name_candidate) > 3 and not re.search(r'\d', name_candidate):
                         result["account_holder_name"] = name_candidate.title()
-                        print(f"✅ SBI Name found (after label): {result['account_holder_name']}")
+                 
                         break
             
             # Look for S/D/H/o pattern (Son/Daughter/Husband of)
@@ -286,7 +285,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                     if len(prev_line) > 3 and not re.search(r'\d', prev_line):
                         if not any(x in prev_line.upper() for x in ["BANK", "STATEMENT", "ADDRESS", "BRANCH"]):
                             result["account_holder_name"] = prev_line.title()
-                            print(f"✅ SBI Name found (before S/D/H/o): {result['account_holder_name']}")
+            
                             break
     
     # General pattern matching
@@ -363,7 +362,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                     
                     if addr_parts:
                         result["address"] = " ".join(addr_parts).title()
-                        print(f"✅ SBI Address found: {result['address']}")
+               
                         break
     
     # General pattern
@@ -391,7 +390,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
     # =====================================================
 
     if not result["account_number"]:
-        print("⚠️ Entering dynamic account number fallback...")
+  
 
         candidates = []
 
@@ -408,7 +407,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                 
                 # ✅ CRITICAL: Skip if this is the CIF number
                 if result.get("cif_number") and num == result["cif_number"]:
-                    print(f"  ⏭️ Skipping CIF number: {num}")
+                  
                     continue
 
                 score = 0
@@ -417,7 +416,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                 # ✅ Positive signals
                 if any(k in context for k in ["ACCOUNT","A/C","AC NO"]):
                     score += 8
-                    print(f"  ✅ Found {num} with ACCOUNT context (+8)")
+           
 
                 # Build window of nearby lines for context
                 window = " ".join(
@@ -426,7 +425,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
 
                 if "ACCOUNT" in window and "NO" in window:
                     score += 5
-                    print(f"  ✅ Found {num} near 'ACCOUNT NO' (+5)")
+   
 
                 if "NAME" in window:
                     score += 1
@@ -442,7 +441,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                 for term in penalty_terms:
                     if term in window:
                         score -= 10
-                        print(f"  ❌ Found {num} near '{term}' (-10)")
+                 
                         break
 
                 # ✅ Length preference (typical account numbers)
@@ -451,7 +450,7 @@ def parse_passbook(ocr_lines=None, file_url=None):
                 elif len(num) == 10:
                     score += 1
 
-                print(f"  📊 Candidate: {num} | Score: {score}")
+
                 candidates.append((num, score))
 
         if candidates:
@@ -459,12 +458,10 @@ def parse_passbook(ocr_lines=None, file_url=None):
 
             best_num, best_score = candidates[0]
 
-            print(f"\n🏆 Best candidate: {best_num} with score {best_score}")
 
             if best_score > 0:
                 result["account_number"] = best_num
-                print(f"✅ Dynamic Account Selected: {best_num}")
-            else:
-                print(f"⚠️ Best score is {best_score}, not selecting any account number")
+ 
+        
 
     return result
