@@ -1,136 +1,151 @@
 import re
-import pdfplumber
-import requests
-import tempfile
-from PIL import Image
-from app.paddle_ocr_engine import extract_text_paddle
 
 
-def parse_oppo_invoice(file_path):
+# -----------------------
+# CLEAN TEXT
+# -----------------------
+def clean_text(text: str) -> str:
+    text = text.replace(",", "")
+    text = text.replace("|", " ")
+    text = re.sub(r"\n+", "\n", text)
+    return text.upper()
 
-    # ================= DOWNLOAD IF URL =================
-    if file_path.startswith("http"):
 
-        headers = {"User-Agent": "Mozilla/5.0"}
+# -----------------------
+# 🔥 EXTRACT TABLE ROWS
+# -----------------------
+def extract_items(text: str):
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    items = []
 
-        r = requests.get(file_path, headers=headers)
+    i = 0
+    sl_no = 0
 
-        if r.status_code != 200:
-            print("Download failed:", r.status_code)
-            return {}
+    while i < len(lines):
 
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
-        tmp.write(r.content)
-        tmp.close()
+        line = lines[i]
 
-        file_path = tmp.name
+        # Stop at total
+        if line.startswith("TOTAL"):
+            break
 
-    # ================= RESULT TEMPLATE =================
-    result = {
-        "brand": "OPPO",
-        "invoice_no": None,
-        "date": None,
-        "seller": None,
-        "buyer": None,
-        "imei": None,
-        "model": None,
-        "color": None,
-        "items": [],
-        "totals": {},
-        "raw_text": None
+        # detect HSN row (key anchor)
+        hsn_match = re.search(r"\b\d{6,8}\b", line)
+
+        if hsn_match:
+
+            hsn = hsn_match.group()
+
+            # look forward for numeric values
+            combined = " ".join(lines[i:i+3])
+
+            # quantity
+            qty_match = re.search(r"\b(\d+)\s*(UOM|NOS|PCS)\b", combined)
+
+            # amounts
+            amounts = re.findall(r"\d+\.\d{2}", combined)
+
+            # description = previous line(s)
+            description = lines[i-1] if i > 0 else "UNKNOWN ITEM"
+
+            if len(description) < 3 and i > 1:
+                description = lines[i-2]
+
+            if qty_match and amounts:
+
+                sl_no += 1
+
+                items.append({
+                    "slNo": sl_no,
+                    "description": description.strip(),
+                    "hsnSac": hsn,
+                    "quantity": float(qty_match.group(1)),
+                    "unit": qty_match.group(2),
+                    "rate": float(amounts[0]),
+                    "amount": float(amounts[-1])
+                })
+
+        i += 1
+
+    return items
+
+
+# -----------------------
+# 🔥 TOTALS EXTRACTION
+# -----------------------
+def extract_totals(text: str):
+
+    def get(pattern):
+        m = re.search(pattern, text)
+        return float(m.group(1)) if m else 0
+
+    return {
+        "taxableValue": get(r"TOTAL TAXABLE VALUE[:\s]*([\d.]+)"),
+        "cgst": get(r"CGST TAX AMOUNT[:\s]*([\d.]+)"),
+        "sgst": get(r"SGST TAX AMOUNT[:\s]*([\d.]+)"),
+        "totalPayable": get(r"TOTAL PAYABLE BY CUSTOMER[:\s]*([\d.]+)"),
+        "grandTotal": get(r"GRAND TOTAL.*?([\d.]+)")
     }
 
-    # ================= OCR =================
-    is_pdf = file_path.lower().endswith(".pdf")
 
-    if is_pdf:
-        with pdfplumber.open(file_path) as pdf:
-            raw = "\n".join([p.extract_text() or "" for p in pdf.pages])
-            lines = [l.strip().upper() for l in raw.split("\n") if l.strip()]
-    else:
-        img = Image.open(file_path).rotate(90, expand=True)
-        ocr = extract_text_paddle(img)
-        lines = [x["text"].upper().strip() for x in ocr if x.get("text")]
+# -----------------------
+# 🔥 EXTRA FIELDS
+# -----------------------
+def extract_extra(text: str):
 
-    raw_text = "\n".join(lines)
-    result["raw_text"] = raw_text
+    def safe(p):
+        m = re.search(p, text)
+        if not m:
+            return None
+        # Return group(1) if a capture group exists, else group(0)
+        return m.group(1).strip() if m.lastindex and m.lastindex >= 1 else m.group(0).strip()
 
-    if not raw_text:
-        return result
+    return {
+        "invoiceNumber": safe(r"INVOICE NO\.?\s*[:\-]?\s*([A-Z0-9]+)"),
+        "invoiceDate": safe(r"DATE\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})"),
+        "imei": safe(r"\b(\d{15})\b"),                          # ✅ added capture group
+        "model": safe(r"OPPO\s+([A-Z0-9\s\(\)\+\-]+)")         # ✅ added capture group
+    }
 
-    single = re.sub(r"\s+", " ", raw_text)
 
-    # ================= HELPERS =================
-    def find(p):
-        m = re.search(p, single, re.I)
-        return m.group(1).strip() if m else None
+# -----------------------
+# 🔥 MAIN FUNCTION
+# -----------------------
+def parse_oppo_invoice(text: str):
 
-    def is_money(x):
-        return re.match(r"^\d+\.\d{2}$", x)
+    if isinstance(text, list):
+        text = "\n".join([str(x) for x in text])
 
-    def is_code(x):
-        return re.match(r"^\d{6,9}$", x)
+    text = clean_text(text)
 
-    # ================= HEADER =================
-    result["invoice_no"] = find(r"INVOICE\s*NO\.?\s*[:\-]?\s*([A-Z0-9]+)")
-    result["date"] = find(r"DATE\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})")
-    result["seller"] = find(r"SELLER[_ ]?NAME\s*[:\-]?\s*(.*?)\s*BILL TO")
-    result["buyer"] = find(r"BUYER NAME\s*[:\-]?\s*(.*?)\s*(CONTACT|ADDRESS|CITY)")
-    result["imei"] = find(r"IME[I1]/?SN\s*(\d{15})")
-    result["model"] = find(r"MODEL\s*[:\-]?\s*(OPPO\s*[A-Z0-9()+ ]+)")
-    result["color"] = find(r"COLOR\s*[:\-]?\s*([A-Z ]+?)\s*COLOR")
+    if "INVOICE" not in text:
+        return {"detected": False, "reason": "Not invoice"}
 
-    # ================= TOTALS =================
-    result["totals"]["grand_total"] = find(
-        r"GRAND TOTAL IN FIGURES\s*[:\-]?\s*([\d,]+\.\d{2})"
-    )
+    items = extract_items(text)
+    totals = extract_totals(text)
+    extra = extract_extra(text)
 
-    result["totals"]["igst"] = find(
-        r"IGST TAX AMOUNT\s*[:\-]?\s*([\d.]+)"
-    )
+    if not items:
+        return {
+            "detected": False,
+            "reason": "Items not found",
+            "preview": text[:300]
+        }
 
-    # ================= ITEM PARSER =================
-    items = []
-    current = {"description_parts": []}
-
-    for i, line in enumerate(lines):
-
-        # New item
-        if re.match(r"^\d{1,2}$", line):
-            if "rate" in current:
-                current["description"] = " ".join(current["description_parts"])
-                current.pop("description_parts", None)
-                items.append(current)
-
-            current = {"description_parts": []}
-            continue
-
-        # Description parts
-        if any(k in line for k in ["DISPLAY","ASSEMB","COVER","MAINBOARD","SERVICE"]):
-            current["description_parts"].append(line)
-            continue
-
-        # Codes
-        if is_code(line):
-            if "material_code" not in current:
-                current["material_code"] = line
-            else:
-                current["hsn"] = line
-            continue
-
-        # Rate detection
-        if line == "UOM":
-            for j in range(i+1, i+6):
-                if j < len(lines) and is_money(lines[j]):
-                    current["rate"] = lines[j]
-                    break
-
-    # Last item
-    if "rate" in current:
-        current["description"] = " ".join(current["description_parts"])
-        current.pop("description_parts", None)
-        items.append(current)
-
-    result["items"] = items
-
-    return result
+    return {
+        "detected": True,
+        "invoiceNumber": extra["invoiceNumber"],
+        "invoiceDate": extra["invoiceDate"],
+        "device": {
+            "model": extra["model"],
+            "imei": extra["imei"]
+        },
+        "items": items,
+        "summary": {
+            "taxableValue": totals["taxableValue"],
+            "cgst": totals["cgst"],
+            "sgst": totals["sgst"],
+            "totalPayable": totals["totalPayable"],
+            "grandTotal": totals["grandTotal"]
+        }
+    }

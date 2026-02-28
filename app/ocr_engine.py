@@ -84,7 +84,6 @@ def extract_text(input_data, force_deskew: bool = False):
         if force_deskew:
             img_cv = auto_rotate_and_deskew(input_data)
         else:
-            # Only deskew large images (heuristic for speed)
             h, w = img_cv.shape[:2]
             if w > 1400:
                 img_cv = auto_rotate_and_deskew(input_data)
@@ -95,19 +94,48 @@ def extract_text(input_data, force_deskew: bool = False):
         raise ValueError("extract_text expects image path or PIL.Image")
 
     # -------------------------
-    # 2. Resize very large images (huge speed boost)
+    # 2. Resize large images
     # -------------------------
     max_width = 1800
     if pil_img.width > max_width:
         ratio = max_width / pil_img.width
         new_size = (max_width, int(pil_img.height * ratio))
-
-        # Faster resize (good enough for OCR)
         pil_img = pil_img.resize(new_size, Image.BILINEAR)
 
     # -------------------------
-    # 3. OCR (single call only)
+    # 3. OCR
     # -------------------------
     results = extract_text_paddle(pil_img)
 
-    return results
+    # -------------------------
+    # ✅ FIX: Convert to string
+    # -------------------------
+    if isinstance(results, str):
+        return results
+
+    all_text = []
+
+    for r in results:
+        if isinstance(r, dict) and "text" in r:
+            txt = r.get("text", "").strip()
+            if txt:
+                all_text.append(txt)
+
+        elif isinstance(r, (list, tuple)):
+            try:
+                txt = str(r[0]).strip()
+                if txt:
+                    all_text.append(txt)
+            except:
+                pass
+
+        elif isinstance(r, str):
+            if r.strip():
+                all_text.append(r)
+
+    final_text = "\n".join(all_text)
+
+    if not final_text.strip():
+        raise ValueError("Empty OCR output")
+
+    return final_text

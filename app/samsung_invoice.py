@@ -1,123 +1,204 @@
 import re
+import cv2
+import numpy as np
+from pdf2image import convert_from_path
+from paddleocr import PaddleOCR
 
 
-# -----------------------
-# CLEAN
-# -----------------------
-def clean_lines(lines):
-    out = []
-    for l in lines:
-        if not l:
-            continue
-        l = l.upper().strip()
-        l = re.sub(r"\s+", " ", l)
-        out.append(l)
-    return out
+# ══════════════════════════════════════════════════════════════
+# INIT OCR
+# ══════════════════════════════════════════════════════════════
+
+ocr = PaddleOCR(use_angle_cls=True, lang='en')
 
 
-def parse_amt(x):
+# ══════════════════════════════════════════════════════════════
+# STEP 1 — PDF → IMAGE
+# ══════════════════════════════════════════════════════════════
+
+def pdf_to_images(pdf_path):
+    return convert_from_path(pdf_path, dpi=300)  # HIGH DPI
+
+
+# ══════════════════════════════════════════════════════════════
+# STEP 2 — PREPROCESS IMAGE (VERY IMPORTANT)
+# ══════════════════════════════════════════════════════════════
+
+def preprocess(img):
+    img = np.array(img)
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+    # Improve contrast
+    gray = cv2.equalizeHist(gray)
+
+    # Blur
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    # Threshold
+    _, thresh = cv2.threshold(
+        blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )
+
+    return thresh
+
+
+# ══════════════════════════════════════════════════════════════
+# STEP 3 — OCR EXTRACTION
+# ══════════════════════════════════════════════════════════════
+
+def extract_ocr(pdf_path):
+    images = pdf_to_images(pdf_path)
+    results = []
+
+    for img in images:
+        processed = preprocess(img)
+        res = ocr.ocr(processed)
+        results.extend(res)
+
+    return results
+
+
+# ══════════════════════════════════════════════════════════════
+# STEP 4 — FLATTEN OCR (FIXED VERSION)
+# ══════════════════════════════════════════════════════════════
+
+def flatten_ocr(ocr_result):
+    lines = []
+
+    def walk(item):
+        if isinstance(item, str):
+            lines.append(item.strip())
+            return
+
+        if isinstance(item, (list, tuple)):
+            # PaddleOCR line: [bbox, [text, score]]
+            if len(item) == 2 and isinstance(item[1], (list, tuple)):
+                if isinstance(item[1][0], str):
+                    lines.append(item[1][0].strip())
+                    return
+
+            for sub in item:
+                walk(sub)
+
+    walk(ocr_result)
+
+    text = "\n".join([l for l in lines if l])
+    return text
+
+
+# ══════════════════════════════════════════════════════════════
+# STEP 5 — HELPERS
+# ══════════════════════════════════════════════════════════════
+
+def find(pattern, text):
+    m = re.search(pattern, text, re.IGNORECASE | re.DOTALL)
+    return m.group(1).strip() if m else None
+
+
+def to_float(val):
+    if not val:
+        return None
     try:
-        return float(x.replace(",", ""))
+        return float(re.sub(r"[^\d.]", "", val))
     except:
-        return 0.0
+        return None
 
 
-# -----------------------
-# SERVICES
-# -----------------------
-def extract_services(lines):
+# ══════════════════════════════════════════════════════════════
+# STEP 6 — MAIN PARSER
+# ══════════════════════════════════════════════════════════════
 
-    services = []
-    capture = False
-    buffer = []
+def parse_invoice(text):
+    print("\n===== OCR TEXT PREVIEW =====\n", text[:1000])
 
-    for line in lines:
+    data = {}
 
-        if "DETAILS OF SERVICES" in line:
-            capture = True
-            continue
+    # ── Invoice ─────────────────────────────
+    data["invoice_no"] = find(r"Invoice\s*No\s*[:\-]?\s*([\w\d]+)", text)
+    data["invoice_date"] = find(r"Invoice\s*Date\s*[:\-]?\s*([\d./]+)", text)
 
-        if "DETAILS OF SPARES" in line:
-            break
+    # ── Supplier ───────────────────────────
+    data["supplier_name"] = find(
+        r"Name\s*&\s*Address\s*of\s*the\s*Supplier\s*\n([^\n]+)", text
+    )
 
-        if not capture:
-            continue
+    data["supplier_gstin"] = find(r"GSTIN\s+([A-Z0-9]{15})", text)
 
-        buffer.append(line)
-
-    text = " ".join(buffer)
-
-    # find LABOUR COST row
-    pattern = re.findall(
-        r"(LABOUR COST).*?(\d{6}).*?([\d,.]+\.\d{2}).*?([\d,.]+\.\d{2})",
+    # ── Buyer ──────────────────────────────
+    buyer_block = find(
+        r"Name\s*&\s*Address\s*of\s*the\s*Buyer\s*\n(.*?)(?:GSTIN|Contact)",
         text
     )
 
-    for p in pattern:
-        services.append({
-            "description": p[0],
-            "sac_code": p[1],
-            "taxable_value": parse_amt(p[2]),
-            "total_amount": parse_amt(p[3])
-        })
+    if buyer_block:
+        lines = [l.strip() for l in buyer_block.split("\n") if l.strip()]
+        data["buyer_name"] = lines[0] if lines else None
+        data["buyer_address"] = " ".join(lines[1:])
 
-    return services
+    data["buyer_gstin"] = find(r"GSTIN\s+(07[A-Z0-9]{13})", text)
 
+    # ── Device ─────────────────────────────
+    data["model"] = find(r"Model\s+([A-Z0-9]+)", text)
+    data["serial_no"] = find(r"Serial\s*No\s+([A-Z0-9]+)", text)
 
-# -----------------------
-# SPARES
-# -----------------------
-def extract_spares(lines):
-
-    spares = []
-    capture = False
-    buffer = []
-
-    for line in lines:
-
-        if "DETAILS OF SPARES" in line:
-            capture = True
-            continue
-
-        if "TOTAL AMOUNT" in line:
-            break
-
-        if not capture:
-            continue
-
-        buffer.append(line)
-
-    text = " ".join(buffer)
-
-    # part code pattern
-    matches = re.findall(
-        r"(GH\d{2}-\w+).*?(OLED|BATTERY|KIT).*?(\d{8}).*?(\d).*?([\d,.]+\.\d{2}).*?([\d,.]+\.\d{2})",
-        text
+    # ── Amount ─────────────────────────────
+    data["total_amount"] = to_float(
+        find(r"Total\s*Amount.*?([\d,]+\.\d{2})", text)
     )
 
-    for m in matches:
-        spares.append({
-            "part_code": m[0],
-            "description": m[1],
-            "hsn_code": m[2],
-            "qty": int(m[3]),
-            "taxable_value": parse_amt(m[4]),
-            "total_amount": parse_amt(m[5])
-        })
+    # ── Repair Date ────────────────────────
+    data["repair_date"] = find(
+        r"Repair\s*complete\s*DT\s*[:\-]?\s*([\d./]+)", text
+    )
 
-    return spares
+    return data
 
 
-# -----------------------
-# MAIN
-# -----------------------
-def parse_samsung_invoice(ocr_lines):
+# ══════════════════════════════════════════════════════════════
+# STEP 7 — RUN
+# ══════════════════════════════════════════════════════════════
 
-    texts = [x["text"] for x in ocr_lines if x.get("text")]
-    lines = clean_lines(texts)
+def process_invoice(pdf_path):
+    ocr_result = extract_ocr(pdf_path)
 
-    return {
-        "brand": "SAMSUNG",
-        "details_of_services": extract_services(lines),
-        "details_of_spares": extract_spares(lines),
-    }
+    text = flatten_ocr(ocr_result)
+
+    if not text.strip():
+        print("❌ OCR FAILED — No text extracted")
+        return None
+
+    parsed = parse_invoice(text)
+
+    return parsed
+
+
+# ══════════════════════════════════════════════════════════════
+# ENTRY
+# ══════════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    pdf_path = "invoice.pdf"  # ← CHANGE THIS
+
+    result = process_invoice(pdf_path)
+
+    print("\n===== FINAL OUTPUT =====")
+    print(result)
+    # ══════════════════════════════════════════════════════════════
+# PUBLIC FUNCTION (FIX FOR FASTAPI IMPORT)
+# ══════════════════════════════════════════════════════════════
+
+def parse_samsung_invoice(ocr_result):
+    """
+    This is the function FastAPI imports.
+    It converts OCR → text → structured JSON
+    """
+
+    text = flatten_ocr(ocr_result)
+
+    if not text.strip():
+        return {
+            "error": "OCR failed - no text extracted"
+        }
+
+    return parse_invoice(text)

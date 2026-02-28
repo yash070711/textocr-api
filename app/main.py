@@ -25,13 +25,22 @@ from app.utils import download_file
 from app.models import OcrRequest
 from app.kyc_parser import parse_kyc
 from app.pdf_utils import extract_pdf_text_lines
-
+from app.vivo_invoice import parse_invoice_dynamic
+from fastapi import UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from typing import List
+import os, uuid, traceback, shutil, requests, time
+from PIL import Image
+import shutil
+from app.whisper_service import whisper_model
+from app.excel_image_mapper import process_excel_smart
 reader = HybridImeiReader()
 
 app = FastAPI()
 
 barcode_reader = BarcodeReader()
-
+TEMP_DIR = "temp"
+os.makedirs(TEMP_DIR, exist_ok=True)
 def download_file(url: str) -> str:
     url = str(url).strip().rstrip("/")
 
@@ -59,25 +68,73 @@ def download_file(url: str) -> str:
         if ext not in ["jpg", "jpeg", "png", "pdf"]:
             ext = "jpg"
 
-    filename = f"temp_{uuid.uuid4().hex}.{ext}"
+    filename = os.path.join(TEMP_DIR, f"temp_{uuid.uuid4().hex}.{ext}")
     with open(filename, "wb") as f:
         f.write(r.content)
 
     return filename
 
-def run_ocr(filename: str):
-    """Handles image or PDF automatically"""
-    all_lines = []
+def run_ocr(filename: str) -> list[str]:
+    """
+    Smart OCR:
+    1. Try pdfplumber (FAST)
+    2. If no text → fallback to PaddleOCR
+    """
 
+    # =========================
+    # 📄 PDF CASE
+    # =========================
     if filename.lower().endswith(".pdf"):
-        pages = pdf_to_images(filename)
-        for page in pages:
-            all_lines.extend(extract_text(page))
-    else:
-        all_lines = extract_text(filename)
+        try:
+            import pdfplumber
 
-    return all_lines
+            lines = []
 
+            with pdfplumber.open(filename) as pdf:
+                for page in pdf.pages[:1]:  # only first page (fast)
+                    text = page.extract_text()
+
+                    if text:
+                        for line in text.split("\n"):
+                            if line.strip():
+                                lines.append(line.strip())
+
+            # ✅ If pdf text found → return directly
+            if lines:
+                return lines
+
+            print("⚠️ No text in PDF → fallback to OCR")
+
+        except Exception as e:
+            print("⚠️ pdfplumber failed:", str(e))
+
+        # =========================
+        # 🔄 FALLBACK → OCR
+        # =========================
+        import fitz
+
+        doc  = fitz.open(filename)
+        page = doc[0]
+        mat  = fitz.Matrix(2.0, 2.0)
+        pix  = page.get_pixmap(matrix=mat)
+        doc.close()
+
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
+        tmp.close()
+        pix.save(tmp.name)
+
+        try:
+            result = _ocr_engine.ocr(tmp.name)
+        finally:
+            os.remove(tmp.name)
+
+        return _parse_paddle_result(result)
+
+    # =========================
+    # 🖼 IMAGE CASE
+    # =========================
+    result = _ocr_engine.ocr(filename)
+    return _parse_paddle_result(result)
 def is_passbook_complete(data: dict) -> bool:
     required = ["account_number", "ifsc", "account_holder_name"]
     return all(data.get(k) for k in required)
@@ -382,45 +439,80 @@ def read_purchase_device(payload: OcrRequest):
 # ----------------------------
 # OPPO INVOICE PARSER
 
+
+
 @app.post("/invoice/oppo")
 def read_oppo_invoice(payload: OcrRequest):
     filename = None
 
     try:
         filename = download_file(payload.fileUrl)
-        data = parse_oppo_invoice(filename)
+
+        # ✅ OCR now always returns string
+        text = extract_text(filename)
+
+        if not text or not text.strip():
+            raise ValueError("OCR returned empty text")
+
+        # ✅ Parse
+        data = parse_oppo_invoice(text)
 
         return {
             "documentname": "oppo_invoice",
             "extracted_data": data
         }
 
-    except Exception:
+    except Exception as e:
+        import traceback
         traceback.print_exc()
         raise HTTPException(
             status_code=500,
-            detail="OPPO invoice parsing failed"
+            detail=f"OPPO invoice parsing failed: {str(e)}"
         )
 
     finally:
         if filename and os.path.exists(filename):
             os.remove(filename)
+      # ----------------------------
+# SAMSUNG INVOICE PARSER      
+
+
 
 @app.post("/ocr/samsung-invoice")
 def read_samsung_invoice(payload: OcrRequest):
 
     filename = None
+    temp_files = []  # track any temp PDF-page images for cleanup
 
     try:
         filename = download_file(payload.fileUrl)
+        ext = os.path.splitext(filename)[1].lower()
 
-        # ✅ Convert to PIL Image
-        img = Image.open(filename).convert("RGB")
+        if ext == ".pdf":
+            # pdf_to_images returns either PIL Images or file path strings
+            images = pdf_to_images(filename)
 
-        # OCR
-        ocr_result = extract_text_paddle(img)
+            all_ocr = []
+            for img in images:
+                # Handle both: PIL Image object OR file path string
+                if isinstance(img, str):
+                    temp_files.append(img)
+                    pil_img = Image.open(img).convert("RGB")
+                else:
+                    pil_img = img.convert("RGB")
 
-        # Parse
+                page_ocr = extract_text_paddle(pil_img)
+                if page_ocr:
+                    all_ocr.extend(page_ocr)
+
+            ocr_result = all_ocr
+
+        else:
+            # Image file (JPG, PNG, WEBP, etc.)
+            img = Image.open(filename).convert("RGB")
+            ocr_result = extract_text_paddle(img)
+
+        # Parse structured data
         result = parse_samsung_invoice(ocr_result)
 
         return {
@@ -436,9 +528,15 @@ def read_samsung_invoice(payload: OcrRequest):
         )
 
     finally:
+        # Clean up original download
         if filename and os.path.exists(filename):
             os.remove(filename)
+        # Clean up any temp page images created by pdf_to_images
+        for f in temp_files:
+            if os.path.exists(f):
+                os.remove(f)
 
+#----------------------KYC
 @app.post("/ocr/kyc")
 def read_kyc(payload: OcrRequest):
 
@@ -463,4 +561,111 @@ def read_kyc(payload: OcrRequest):
     finally:
         if filename and os.path.exists(filename):
             os.remove(filename)
-   
+   # ----------------------------
+# VIVO INVOICE PARSER
+
+@app.post("/invoice/vivo")
+def read_vivo_invoice(payload: OcrRequest):
+    filename = None
+
+    try:
+        # 1️⃣ Download
+        filename = download_file(payload.fileUrl)
+
+        # 2️⃣ Parse
+        data = parse_invoice_dynamic(filename)
+
+        return {
+            "document": "vivo_invoice",
+            "status": "success",
+            "data": data
+        }
+
+    except Exception as e:
+        traceback.print_exc()
+
+        return {
+            "document": "vivo_invoice",
+            "status": "failed",
+            "error": str(e)
+        }
+
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
+
+@app.post("/audio/translate")
+def read_audio(
+    file: UploadFile = File(...),
+    lang: str = None
+):
+    temp_path = None
+
+    try:
+        temp_path = f"temp_{uuid.uuid4()}.wav"
+
+        with open(temp_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        # 🔥 Task 1: Transcribe in original language (Telugu)
+        segs_original, info = whisper_model.transcribe(
+            temp_path,
+            language=lang if lang else None,
+            task="transcribe",        # 🔥 keeps original script
+            beam_size=1,
+            vad_filter=True,
+            without_timestamps=True,
+            condition_on_previous_text=False,
+        )
+        original_text = " ".join([s.text for s in segs_original]).strip()
+
+        # 🔥 Task 2: Translate to English
+        segs_english, _ = whisper_model.transcribe(
+            temp_path,
+            language=info.language,   # 🔥 use detected language for accuracy
+            task="translate",
+            beam_size=1,
+            vad_filter=True,
+            without_timestamps=True,
+            condition_on_previous_text=False,
+        )
+        english_text = " ".join([s.text for s in segs_english]).strip()
+
+        return {
+            "document": "audio_translate",
+            "status": "success",
+            "data": {
+                "detected_language": info.language,   # "te" = Telugu
+                "original_text": original_text,       # తెలుగు లో టెక్స్ట్
+                "english_text": english_text          # English translation
+            }
+        }
+
+    except Exception as e:
+        traceback.print_exc()
+        return {
+            "document": "audio_translate",
+            "status": "failed",
+            "error": str(e)
+        }
+
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+@app.post("/ocr/excel-only")
+def excel_only(excel_file: UploadFile = File(...)):
+
+    import shutil
+
+    path = f"temp_{excel_file.filename}"
+
+    with open(path, "wb") as f:
+        shutil.copyfileobj(excel_file.file, f)
+
+    result = process_excel_smart(path)
+
+    return {
+        "status": "success",
+        "data": result
+    }
