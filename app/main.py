@@ -34,6 +34,7 @@ from PIL import Image
 import shutil
 from app.whisper_service import whisper_model
 from app.excel_image_mapper import process_excel_smart
+from app.reliancepdf import extract_po
 reader = HybridImeiReader()
 
 app = FastAPI()
@@ -208,7 +209,7 @@ def normalize_ocr_lines(ocr_result):
 # ----------------------------
 # CHEQUE OCR
 # ----------------------------
-@app.post("/ocr/cheque")
+@app.post("/ocr/cheque",tags=["Bank"])
 def cheque_ocr(payload: OcrRequest):
     filename = None
 
@@ -238,7 +239,7 @@ def cheque_ocr(payload: OcrRequest):
 # ----------------------------
 # PASSBOOK OCR
 # ----------------------------
-@app.post("/ocr/passbook")
+@app.post("/ocr/passbook",tags=["Bank"])
 def passbook_ocr(payload: OcrRequest):
     filename = None
 
@@ -266,7 +267,7 @@ def passbook_ocr(payload: OcrRequest):
 # ----------------------------
 # BARCODE
 # ----------------------------
-@app.post("/barcode/read")
+@app.post("/barcode/read",tags=["QR"])
 def barcode_reader_api(payload: OcrRequest):
 
     documentname = getattr(payload, "documentname", None)
@@ -307,7 +308,7 @@ def barcode_reader_api(payload: OcrRequest):
 # ----------------------------
 # PAYMENT PROOF OCR 
 # ----------------------------
-@app.post("/ocr/payment-proof")
+@app.post("/ocr/payment-proof",tags=["Payment Screen shots"])
 def payment_proof_ocr(payload: OcrRequest):
     filename = None
     try:
@@ -337,7 +338,7 @@ def payment_proof_ocr(payload: OcrRequest):
 # ----------------------------
 # BANK ID OCR   
 
-@app.post("/ocr/bank-id")
+@app.post("/ocr/bank-id",tags=["Bank"])
 def bank_id_ocr(payload: OcrRequest):
     filename = None
     try:
@@ -371,7 +372,7 @@ def bank_id_ocr(payload: OcrRequest):
 # ----------------------------
 # IMEI READER   
 
-@app.post("/ocr/imei")
+@app.post("/ocr/imei",tags=["imei"])
 def read_imei(payload: OcrRequest):
 
     filename = None
@@ -406,7 +407,7 @@ reader = PurchaseDeviceReader()
 # PURCHASE DEVICE READER   
 # ----------------------------
 
-@app.post("/ocr/purchase-device")
+@app.post("/ocr/purchase-device",tags=["mobile-box"])
 def read_purchase_device(payload: OcrRequest):
 
     filename = None
@@ -441,7 +442,7 @@ def read_purchase_device(payload: OcrRequest):
 
 
 
-@app.post("/invoice/oppo")
+@app.post("/invoice/oppo",tags=["invoice"])
 def read_oppo_invoice(payload: OcrRequest):
     filename = None
 
@@ -478,7 +479,7 @@ def read_oppo_invoice(payload: OcrRequest):
 
 
 
-@app.post("/ocr/samsung-invoice")
+@app.post("/ocr/samsung-invoice",tags=["invoice"])
 def read_samsung_invoice(payload: OcrRequest):
 
     filename = None
@@ -564,7 +565,7 @@ def read_kyc(payload: OcrRequest):
    # ----------------------------
 # VIVO INVOICE PARSER
 
-@app.post("/invoice/vivo")
+@app.post("/invoice/vivo",tags=["invoice"])
 def read_vivo_invoice(payload: OcrRequest):
     filename = None
 
@@ -594,7 +595,7 @@ def read_vivo_invoice(payload: OcrRequest):
         if filename and os.path.exists(filename):
             os.remove(filename)
 
-@app.post("/audio/translate")
+@app.post("/audio/translate",tags=["Audio-text"])
 def read_audio(
     file: UploadFile = File(...),
     lang: str = None
@@ -653,7 +654,7 @@ def read_audio(
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
 
-@app.post("/ocr/excel-only")
+@app.post("/ocr/excel-only", tags=["Reliance"])
 def excel_only(excel_file: UploadFile = File(...)):
 
     import shutil
@@ -669,3 +670,32 @@ def excel_only(excel_file: UploadFile = File(...)):
         "status": "success",
         "data": result
     }
+@app.post("/ocr/purchase-order", tags=["Reliance"])
+def purchase_order(pdf_file: UploadFile = File(...)):
+   
+
+    if not pdf_file.filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid file type. Please upload a .pdf file."
+        )
+
+    path = f"temp_{pdf_file.filename}"
+
+    try:
+        with open(path, "wb") as f:
+            shutil.copyfileobj(pdf_file.file, f)
+
+        result = extract_po(path)
+
+        return {
+            "status": "success",
+            "data": result
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Extraction failed: {str(e)}")
+
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
