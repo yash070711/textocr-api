@@ -32,7 +32,7 @@ from typing import List
 import os, uuid, traceback, shutil, requests, time
 from PIL import Image
 import shutil
-from app.whisper_service import whisper_model
+# from app.whisper_service import whisper_model
 from app.excel_image_mapper import process_excel_smart
 from app.reliancepdf import extract_po
 reader = HybridImeiReader()
