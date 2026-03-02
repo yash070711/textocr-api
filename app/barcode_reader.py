@@ -319,11 +319,11 @@ class BarcodeReader:
                 other.append({"type": btype, "value": val})
 
         return {
-            "imei":   list(dict.fromkeys(imei)),
-            "qr":     list(dict.fromkeys(qr)),
-            "serial": list(dict.fromkeys(serial)),
-            "other":  self._dedup_dicts(other),
-            "raw":    raw
+            "imei":          list(dict.fromkeys(imei)),
+            "qr":            list(dict.fromkeys(qr)),
+            "serial_number": list(dict.fromkeys(serial)),
+            "other":         self._dedup_dicts(other),
+            "raw":           raw
         }
 
     # ── Helpers ───────────────────────────────────────────────────────────────
@@ -413,12 +413,12 @@ if __name__ == "__main__":
                 print(f"  IMEI:          {result['imei']}")
             if result["qr"]:
                 print(f"  QR Codes:      {result['qr']}")
-            if result["serial"]:
-                print(f"  Serial #s:     {result['serial']}")
+            if result["serial_number"]:
+                print(f"  Serial #s:     {result['serial_number']}")
             if result["other"]:
                 print(f"  Other codes:   {result['other']}")
             if not any([result["imei"], result["qr"],
-                        result["serial"], result["other"]]):
+                        result["serial_number"], result["other"]]):
                 print("  No barcodes found.")
             print(f"\n  Raw ({len(result['raw'])} unique):")
             for r in result["raw"]:

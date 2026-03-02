@@ -21,6 +21,7 @@ _ocr_engine = PaddleOCR(lang="en")
 # -----------------------
 def normalize_ocr_text(text: str) -> str:
     text = text.replace("\r", "")
+    text = re.sub(r"\(CID:\d+\)", "", text)        # strip OCR noise tags like (CID:13)
     text = re.sub(r"[|₹€©]", " ", text)
     text = re.sub(r"[ ]{2,}", " ", text)
     text = re.sub(r"\n{2,}", "\n", text)
@@ -127,7 +128,6 @@ def extract_text(file_path: str) -> str:
     return normalize_ocr_text(text)
 
 
-
 def extract_invoice_header(text: str) -> dict:
     # ── Normalise ─────────────────────────────────────────────────────────────
     # Keep one version without commas (for matching) and work in UPPER.
@@ -139,8 +139,8 @@ def extract_invoice_header(text: str) -> dict:
         m = re.search(pattern, src or clean, flags)
         return m.group(1).strip() if m else None
 
-    DATE_A = r"\d{1,2}[-/][A-Z]{3,9}[-/]\d{2,4}"
-    DATE_N = r"\d{1,2}[-/]\d{1,2}[-/]\d{2,4}"
+    DATE_A   = r"\d{1,2}[-/][A-Z]{3,9}[-/]\d{2,4}"
+    DATE_N   = r"\d{1,2}[-/]\d{1,2}[-/]\d{2,4}"
     DATE_ANY = rf"(?:{DATE_A}|{DATE_N})"
 
     # ── IRN ───────────────────────────────────────────────────────────────────
@@ -182,41 +182,60 @@ def extract_invoice_header(text: str) -> dict:
                 return v
         return None
 
-   
     def get_invoice_number():
+        BLACKLIST = re.compile(
+            r"FLOOR|ROAD|EMAIL|GSTIN|STATE|CIN|PLACE|CONSIGNEE|BUYER",
+            re.IGNORECASE,
+        )
 
-        BLACKLIST = re.compile(r"FLOOR|ROAD|EMAIL|GSTIN|STATE|CIN|PLACE|CONSIGNEE|BUYER", re.IGNORECASE)
-
-        # Pass 1: "Invoice No. AMCPL/25-26/1485" inline
-        m = re.search(r"INVOICE\s*NO\.?\s*[:\-]?\s*([A-Z]{2,}[A-Z0-9\/\-]{3,})", clean, re.IGNORECASE)
+        # Pass 1: "Invoice No. AMCPL/25-26/1485" or "H/25-26/B2B/2697" inline
+        m = re.search(
+            r"INVOICE\s*NO\.?\s*[:\-]?\s*([A-Z]{1,}[A-Z0-9\/\-]{3,})",
+            clean,
+            re.IGNORECASE,
+        )
         if m:
             val = m.group(1).strip()
             if not BLACKLIST.search(val):
-                # Strip any trailing label keyword that got glued
-                val = re.split(r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER)", val, flags=re.IGNORECASE)[0].strip()
+                val = re.split(
+                    r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER)",
+                    val,
+                    flags=re.IGNORECASE,
+                )[0].strip()
                 if len(val) >= 3:
                     return val
 
         # Pass 2: scan each line — find label line, then look for value on same or next line
         for i, line in enumerate(lines):
             if re.search(r"\bINVOICE\s*NO\b", line, re.IGNORECASE):
-                # Inline value
-                m = re.search(r"INVOICE\s*NO\.?\s*[:\-]?\s*([A-Z]{2,}[A-Z0-9\/\-]{2,})", line, re.IGNORECASE)
+                # Inline value — allow single-letter prefix (e.g. H/25-26/B2B/2697)
+                m = re.search(
+                    r"INVOICE\s*NO\.?\s*[:\-]?\s*([A-Z]{1,}[A-Z0-9\/\-]{2,})",
+                    line,
+                    re.IGNORECASE,
+                )
                 if m:
-                    val = re.split(r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER)", m.group(1), flags=re.IGNORECASE)[0].strip()
+                    val = re.split(
+                        r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER)",
+                        m.group(1),
+                        flags=re.IGNORECASE,
+                    )[0].strip()
                     if val and not BLACKLIST.search(val):
                         return val
-                # Next-line value (may be glued to another word)
+                # Next-line value — allow single-letter prefix (e.g. H/25-26/B2B/2697)
                 for j in range(i + 1, min(i + 3, len(lines))):
                     nxt = lines[j]
-                    m = re.search(r"([A-Z]{2,}[0-9\/\-]{3,}[A-Z0-9\/\-]*)", nxt, re.IGNORECASE)
+                    m = re.search(r"([A-Z]{1,}[0-9\/\-]{2,}[A-Z0-9\/\-]*)", nxt, re.IGNORECASE)
                     if m:
-                        val = re.split(r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER)", m.group(1), flags=re.IGNORECASE)[0].strip()
+                        val = re.split(
+                            r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER)",
+                            m.group(1),
+                            flags=re.IGNORECASE,
+                        )[0].strip()
                         if val and not BLACKLIST.search(val) and len(val) >= 5:
                             return val
                 break
         return None
-
 
     def get_invoice_date():
         # Glued pattern: "Dated19-Jan-26" or "Dated 19-Jan-26"
@@ -230,7 +249,7 @@ def extract_invoice_header(text: str) -> dict:
             if v:
                 return v
 
-        # Value-row approach: the invoice number and date are on the SAME line
+        # Value-row approach: the invoice number and date are on the SAME line.
         # Find the line that contains the invoice number value and extract the date from it.
         inv_no = get_invoice_number()
         if inv_no:
@@ -252,15 +271,36 @@ def extract_invoice_header(text: str) -> dict:
                     m = re.search(rf"({DATE_ANY})", lines[i + 1], re.IGNORECASE)
                     if m:
                         return m.group(1)
+
+        # Fallback: "Dated" appears as a column header; its value is on the
+        # same line as the invoice number value (right-column layout).
+        # Scan all lines for a bare date that follows a line containing the invoice no.
+        inv_no = get_invoice_number()
+        if inv_no:
+            for i, line in enumerate(lines):
+                if inv_no in line:
+                    # Check same line for a date after the invoice number
+                    remainder = line[line.index(inv_no) + len(inv_no):]
+                    m = re.search(rf"({DATE_ANY})", remainder, re.IGNORECASE)
+                    if m:
+                        return m.group(1)
+                    # Check immediately adjacent lines (invoice no & date may be
+                    # on consecutive lines in two-column OCR output)
+                    for delta in range(1, 4):
+                        if i + delta < len(lines):
+                            m = re.search(rf"({DATE_ANY})", lines[i + delta], re.IGNORECASE)
+                            if m:
+                                return m.group(1)
+                    break
+
         return None
 
-  
     def get_seller():
         NAME_PAT = re.compile(
-            r"([A-Z][A-Z\s&\.]{5,}"
+            r"([A-Z][A-Z &\.]{5,}"
             r"(?:PVT\.?\s*LTD|LLP|MOTORS|WORKS|GARAGE|AUTO"
             r"|ENTERPRISES|SOLUTIONS|ASSURANCE|MOBILE\s*CARE))",
-            re.IGNORECASE
+            re.IGNORECASE,
         )
 
         # Right-col labels that may appear on the same line as left-col content
@@ -269,13 +309,13 @@ def extract_invoice_header(text: str) -> dict:
             r"|MODE[\/\s]*(?:TERMS\s*OF\s*)?PAYMENT|REFERENCE\s*NO"
             r"|BUYER[\'S\s]*ORDER|DISPATCH\s*DOC|DISPATCHED|DESTINATION"
             r"|TERMS\s*OF\s*DELIVERY|OTHER\s*REFERENCES).*$",
-            re.IGNORECASE
+            re.IGNORECASE,
         )
 
         STOP_PAT = re.compile(
             r"GSTIN|CIN|STATE\s*NAME|E[-\s]?MAIL|PHONE|CONSIGNEE|BUYER\b"
             r"|INVOICE\s*NO|DISPATCH|DELIVERY\s*NOTE|ACK\b|IRN\b",
-            re.IGNORECASE
+            re.IGNORECASE,
         )
 
         # Find seller name (first company-like name in doc)
@@ -287,9 +327,12 @@ def extract_invoice_header(text: str) -> dict:
         # Seller-specific GSTIN/state/CIN/email: first occurrence in doc
         gstin = safe(r"GSTIN\/UIN\s*[:\-]?\s*([A-Z0-9]{15})")
 
-        raw_state = safe(r"STATE\s*NAME\s*[:\-]?\s*([A-Z]+(?:\s[A-Z]+)?)")
-        state = re.sub(r"\s*CODE\s*$", "", raw_state, flags=re.IGNORECASE).strip() if raw_state else None
-
+        raw_state  = safe(r"STATE\s*NAME\s*[:\-]?\s*([A-Z]+(?:\s[A-Z]+)?)")
+        state      = (
+            re.sub(r"\s*CODE\s*$", "", raw_state, flags=re.IGNORECASE).strip()
+            if raw_state
+            else None
+        )
         state_code = safe(r"CODE\s*[:\-]?\s*(\d{2})\b")
         cin        = safe(r"CIN\s*[:\-]?\s*([A-Z0-9]{21})")
         email      = safe(r"E[-\s]?MAIL\s*[:\-]?\s*([A-Z0-9@._\-]+)")
@@ -308,6 +351,17 @@ def extract_invoice_header(text: str) -> dict:
                         break
                     # Strip right-column content that bled onto this line
                     stripped = RIGHT_STRIP.sub("", line).strip()
+                    # Also strip invoice-number values and date values that
+                    # bleed in when OCR collapses two columns without labels
+                    stripped = re.sub(
+                        r"\b[A-Z]{1,4}[\/\-]\d{2,4}[\/\-][A-Z0-9\/\-]{3,}\b", "", stripped
+                    ).strip()
+                    stripped = re.sub(
+                        r"\b\d{1,2}[-/][A-Z]{3,9}[-/]\d{2,4}\b"
+                        r"|\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b",
+                        "", stripped, flags=re.IGNORECASE
+                    ).strip()
+                    stripped = re.sub(r"\s{2,}", " ", stripped).strip()
                     if stripped:
                         address_lines.append(stripped)
 
@@ -322,7 +376,6 @@ def extract_invoice_header(text: str) -> dict:
             "phone":     phone,
         }
 
-
     def get_party_block(label_patterns):
         RIGHT_STRIP = re.compile(
             r"\s*(?:INVOICE\s*NO|INVOICE\s*DATE|DATED|DELIVERY\s*NOTE"
@@ -331,14 +384,14 @@ def extract_invoice_header(text: str) -> dict:
             r"|DESTINATION|TERMS\s*OF\s*DELIVERY|OTHER\s*REFERENCES"
             r"|[0-9]{8,}\s*(?:DISPATCHED|DELIVERY|DESTINATION)"
             r"|\b\d{8,}\b.*$).*$",
-            re.IGNORECASE
+            re.IGNORECASE,
         )
 
         SECTION_STOP = re.compile(
             r"^(CONSIGNEE|BUYER|BILL\s*TO|SHIP\s*TO|PLACE\s*OF\s*SUPPLY"
-            r"|TERMS\s*OF\s*DELIVERY|SL[\.\s]*NO|S\.?\s*NO"
+            r"|TERMS\s*OF\s*DELIVERY|SL[\.\s]*NO|SL\s+DESCRIPTION|S\.?\s*NO"
             r"|DESCRIPTION\s*OF|INVOICE\s*NO|ACK\b|IRN\b|HSN)",
-            re.IGNORECASE
+            re.IGNORECASE,
         )
 
         for i, line in enumerate(lines):
@@ -362,9 +415,15 @@ def extract_invoice_header(text: str) -> dict:
 
                         # State / Code line
                         if re.search(r"STATE\s*NAME", l, re.IGNORECASE):
-                            sm = re.search(r"STATE\s*NAME\s*[:\-]?\s*([A-Z]+(?:\s[A-Z]+)?)", l, re.IGNORECASE)
+                            sm = re.search(
+                                r"STATE\s*NAME\s*[:\-]?\s*([A-Z]+(?:\s[A-Z]+)?)",
+                                l,
+                                re.IGNORECASE,
+                            )
                             if sm:
-                                state = re.sub(r"\s*CODE\s*$", "", sm.group(1), flags=re.IGNORECASE).strip().upper()
+                                state = re.sub(
+                                    r"\s*CODE\s*$", "", sm.group(1), flags=re.IGNORECASE
+                                ).strip().upper()
                             cm = re.search(r"CODE\s*[:\-]?\s*(\d{2})\b", l)
                             if cm:
                                 state_code = cm.group(1)
@@ -393,7 +452,6 @@ def extract_invoice_header(text: str) -> dict:
         return {}
 
     # ── Place of Supply ───────────────────────────────────────────────────────
-    # Value is a single word (city/state). Stop before "SL", "NO", next label.
     place_of_supply = None
     m_pos = re.search(r"PLACE\s*OF\s*SUPPLY\s*[:\-]?\s*([A-Z]+)", clean, re.IGNORECASE)
     if m_pos:
@@ -402,7 +460,6 @@ def extract_invoice_header(text: str) -> dict:
     # ── Reverse Charge ────────────────────────────────────────────────────────
     reverse_charge = safe(r"REVERSE\s*CHARGE\s*[:\-]?\s*(YES|NO|Y|N)")
 
- 
     RC_LABELS = re.compile(
         r"(?:INVOICE\s*NO\.?|DATED|DELIVERY\s*NOTE(?:\s*DATE)?|"
         r"MODE[\/\s]*(?:TERMS\s*OF\s*)?PAYMENT|REFERENCE\s*NO\.?\s*(?:&|AND)?\s*DATE\.?|"
@@ -422,14 +479,10 @@ def extract_invoice_header(text: str) -> dict:
                 continue
 
             # --- Try to extract value INLINE after the label ---
-            # Remove the label itself and everything before it, then check
-            # what remains on the same line before the next RC label.
             after = re.split(label_re, line, maxsplit=1, flags=re.IGNORECASE)
             if len(after) > 1:
                 remainder = after[-1].strip()
-                # Strip leading punctuation
                 remainder = re.sub(r"^[:\-\.\s]+", "", remainder)
-                # Cut at next RC label
                 remainder = RC_LABELS.split(remainder)[0].strip()
                 if remainder:
                     m = re.match(r"^" + value_re, remainder, re.IGNORECASE)
@@ -437,16 +490,17 @@ def extract_invoice_header(text: str) -> dict:
                         return m.group(1).strip()
 
             # --- Try value on the NEXT line ---
-            # Only accept if it looks like a value (not a label-only line)
             if i + 1 < len(lines):
                 nxt = lines[i + 1].strip()
-                # Skip if the next line starts with a known RC label (no value here)
                 if RC_LABELS.match(nxt):
                     continue
-                # Skip if it's the seller/party address continuing
-                if re.search(r"FLOOR|BUILDING|BRANCH|COMPLEX|ROAD|DELHI|PATNA|MUMBAI", nxt, re.IGNORECASE):
+                if re.search(
+                    r"FLOOR|BUILDING|BRANCH|COMPLEX|ROAD|DELHI|PATNA|MUMBAI",
+                    nxt,
+                    re.IGNORECASE,
+                ):
                     continue
-                # Accept digits-only value (dispatch doc no, etc.)
+                # Accept digits-only value
                 m = re.match(r"^(\d{5,})\b", nxt)
                 if m:
                     return m.group(1)
@@ -459,8 +513,6 @@ def extract_invoice_header(text: str) -> dict:
             break
         return None
 
-    # Dispatch doc no: appears on its own line (a long number)
-    # e.g.  "Dispatch Doc No.  \n  867792074308630Dispatched through"
     def get_dispatch_doc_no():
         v = right_col_val(r"DISPATCH\s*DOC\s*NO\.?", r"(\d{5,})")
         if v:
@@ -498,21 +550,11 @@ def extract_invoice_header(text: str) -> dict:
     destination        = right_col_val(r"\bDESTINATION\b", r"([A-Z][A-Z\s]+[A-Z])")
     terms_of_delivery  = right_col_val(r"TERMS\s*OF\s*DELIVERY", r"([A-Z\s\/]+[A-Z])")
 
-    # Blank-label fields: if value is a known label keyword, treat as None
-    RC_KEYWORD = re.compile(r"^(DATED|MODE|OTHER|DESTINATION|DELIVERY|REFERENCE|DISPATCH)$", re.IGNORECASE)
-    for field_name, val in [
-        ("delivery_note",      delivery_note),
-        ("mode_of_payment",    mode_of_payment),
-        ("reference_no_date",  reference_no_date),
-        ("buyer_order_no",     buyer_order_no),
-        ("dispatched_through", dispatched_through),
-        ("destination",        destination),
-        ("terms_of_delivery",  terms_of_delivery),
-    ]:
-        if val and RC_KEYWORD.match(val.strip()):
-            exec(f"{field_name} = None")
+    RC_KEYWORD = re.compile(
+        r"^(DATED|MODE|OTHER|DESTINATION|DELIVERY|REFERENCE|DISPATCH)$",
+        re.IGNORECASE,
+    )
 
-    # Re-nullify any that matched a pure label keyword (cleaner approach)
     def clean_rc(val):
         if val is None:
             return None
@@ -650,6 +692,7 @@ def extract_invoice_items(text: str) -> list:
         raw_line = lines[i]
 
         line = re.sub(rf"(\d)({UNIT_PATTERN})", r"\1 \2", raw_line, flags=re.IGNORECASE)
+        line = re.sub(r"\(CID:\d+\)", "", line)   # strip OCR noise tags like (CID:13)
         line = re.sub(r"[()]", "", line)
 
         # 1️⃣ Detect table start
@@ -685,14 +728,15 @@ def extract_invoice_items(text: str) -> list:
                     "unit":        "PCS",
                     "rate":        amount,
                     "amount":      amount,
+                    "imei":        None,
                 })
             i += 1
             continue
 
         # ⛔ Stop conditions
         if (
-            re.match(r"^IGST\b",               line, re.IGNORECASE)
-            or re.match(r"^TOTAL\b",            line, re.IGNORECASE)
+            re.match(r"^IGST\b",                line, re.IGNORECASE)
+            or re.match(r"^TOTAL\b",             line, re.IGNORECASE)
             or re.match(r"^AMOUNT\s+CHARGEABLE", line, re.IGNORECASE)
         ):
             break
@@ -700,45 +744,66 @@ def extract_invoice_items(text: str) -> list:
         # 3️⃣ Description buffer
         if not is_pricing_line(line):
             if (
-                not re.search(r"NO\s+GOODS", line, re.IGNORECASE)
-                and not re.search(r"HSN/SAC",  line, re.IGNORECASE)
+                not re.search(r"NO[\W]*\s*GOODS",        line, re.IGNORECASE)
+                and not re.search(r"^GOODS\s+AND\s+SERVICES$", line, re.IGNORECASE)
+                and not re.search(r"HSN[/\s-]*SAC",      line, re.IGNORECASE)
+                and not re.search(r"^SL[\.\s]*NO\b",     line, re.IGNORECASE)
+                and not re.search(r"^INVOICE\s*NO\.?$",  line, re.IGNORECASE)
+                and not re.search(r"^DATED$",             line, re.IGNORECASE)
             ):
                 buffer.append(line)
             i += 1
             continue
 
-        # 4️⃣ Extract pricing
-        match = re.search(
-            rf"(\d{{4,8}})\s+(\d+\.?\d*)\s*({UNIT_PATTERN}).*?([\d.]+).*?({UNIT_PATTERN}).*?([\d.]+)",
-            line,
-            re.IGNORECASE,
+        # 4️⃣ Extract pricing — 3-path matching to handle Part No. column
+        hsn_sac = quantity = unit = rate = amount = inline_part = None
+
+        # Path A: HSN + PartNo + qty + unit  (invoice has a Part No. column)
+        # e.g. "85177990  5437781  1.00 PCS  2966.10  PCS  2966.10"
+        m = re.search(
+            rf"(\d{{4,8}})\s+(\d{{4,10}})\s+(\d+\.?\d*)\s+({UNIT_PATTERN})\b",
+            line, re.IGNORECASE,
         )
+        if m:
+            hsn_sac     = m.group(1)
+            inline_part = m.group(2)          # Part No. from dedicated column
+            quantity    = float(m.group(3))
+            unit        = m.group(4).upper()
+            rest        = line[m.end():]
+            _amts       = re.findall(r"\d+\.\d{2}", rest)
+            if len(_amts) >= 2:
+                rate   = fix_broken_amount(normalize_amount(_amts[0]), " ".join(buffer))
+                amount = fix_broken_amount(normalize_amount(_amts[1]), " ".join(buffer))
+            elif len(_amts) == 1:
+                rate = amount = fix_broken_amount(normalize_amount(_amts[0]), " ".join(buffer))
 
-        if not match:
-            match = re.search(
-                rf"(\d{{4,8}})\s+(\d+\.?\d*)\s*({UNIT_PATTERN}).*?([\d.]+)\s+([\d.]+)",
-                line,
-                re.IGNORECASE,
+        # Path B: HSN + qty + unit + unit + amount  (two UNIT tokens)
+        if not hsn_sac:
+            m = re.search(
+                rf"(\d{{4,8}})\s+(\d+\.?\d*)\s*({UNIT_PATTERN}).*?([\d.]+).*?({UNIT_PATTERN}).*?([\d.]+)",
+                line, re.IGNORECASE,
             )
-            if not match:
-                i += 1
-                continue
-            hsn_sac  = match.group(1)
-            quantity = float(match.group(2))
-            unit     = match.group(3).upper()
-            rate     = fix_broken_amount(normalize_amount(match.group(4)), " ".join(buffer))
-            amount   = fix_broken_amount(normalize_amount(match.group(5)), " ".join(buffer))
-        else:
-            hsn_sac  = match.group(1)
-            quantity = float(match.group(2))
-            unit     = match.group(3).upper()
-            rate     = fix_broken_amount(normalize_amount(match.group(4)), " ".join(buffer))
-            amount   = fix_broken_amount(normalize_amount(match.group(6)), " ".join(buffer))
+            if m:
+                hsn_sac  = m.group(1)
+                quantity = float(m.group(2))
+                unit     = m.group(3).upper()
+                rate     = fix_broken_amount(normalize_amount(m.group(4)), " ".join(buffer))
+                amount   = fix_broken_amount(normalize_amount(m.group(6)), " ".join(buffer))
 
-        qty_match = re.search(rf"(\d+\.?\d*)\s*({UNIT_PATTERN})", line, re.IGNORECASE)
-        amounts   = re.findall(r"\d+\.\d{2}", line)
+        # Path C: HSN + qty + unit + rate + amount  (short fallback)
+        if not hsn_sac:
+            m = re.search(
+                rf"(\d{{4,8}})\s+(\d+\.?\d*)\s*({UNIT_PATTERN}).*?([\d.]+)\s+([\d.]+)",
+                line, re.IGNORECASE,
+            )
+            if m:
+                hsn_sac  = m.group(1)
+                quantity = float(m.group(2))
+                unit     = m.group(3).upper()
+                rate     = fix_broken_amount(normalize_amount(m.group(4)), " ".join(buffer))
+                amount   = fix_broken_amount(normalize_amount(m.group(5)), " ".join(buffer))
 
-        if not qty_match or not amounts:
+        if not hsn_sac or not amount:
             print("❌ ITEM DROPPED:", line)
             buffer = []
             i     += 1
@@ -748,18 +813,50 @@ def extract_invoice_items(text: str) -> list:
 
         line_description = re.sub(r"^\d+\s*\|?\s*", "", line)
         line_description = re.sub(r"\b\d{4,8}\b.*$", "", line_description).strip()
-        description      = line_description if len(line_description) > 5 else " ".join(buffer).strip()
 
+        # ✅ Unified description extraction — handles 3 OCR layouts:
+        #   1. Single-line: entire description on same line as HSN/pricing
+        #   2. Multi-line:  description split across lines BEFORE pricing line
+        #   3. Partial:     some desc lines before + tail fragment on pricing line
+        #
+        # Clean sl-number prefix from buffer lines
+        clean_buf = []
+        for b in buffer:
+            b = re.sub(r"^\d+\s*\|?\s*", "", b).strip()
+            if b:
+                clean_buf.append(b)
+
+        # Discard line_description if it is only quantity/unit noise
+        ld = line_description.strip()
+        if re.match(rf"^[\d\s\.]*({UNIT_PATTERN})?[\d\s\.]*$", ld, re.IGNORECASE):
+            ld = ""
+
+        if clean_buf and ld:
+            description = " ".join(clean_buf) + " " + ld   # Partial
+        elif clean_buf:
+            description = " ".join(clean_buf)               # Multi-line
+        else:
+            description = ld or line_description.strip()    # Single-line
+
+        # Final safety
+        if not description:
+            description = line_description.strip()
+
+        # Rate fallback
         if not rate:
             rate = amount
 
+        # ✅ Clear buffer AFTER using it
         buffer = []
 
         # Part code detection
-        candidate_part = None
+        # Priority 1: inline_part captured from dedicated Part No. column (Path A)
+        # Priority 2: scan inline numbers on the pricing line
+        # Priority 3: next line is a standalone part number
+        candidate_part = inline_part  # already set by Path A, else None
 
-        inline_parts = re.findall(r"\b\d{6,10}\b", line)
-        if inline_parts:
+        if not candidate_part:
+            inline_parts = re.findall(r"\b\d{6,10}\b", line)
             for p in inline_parts:
                 if p != hsn_sac:
                     candidate_part = p
@@ -787,9 +884,55 @@ def extract_invoice_items(text: str) -> list:
             "unit":        unit,
             "rate":        rate,
             "amount":      amount,
+            "imei":        None,
         })
 
         i += 1
+
+        # ✅ Collect description continuation lines AND IMEI that appear AFTER
+        # the pricing line (e.g. "X200 FE Blue PD2465CF" / "(SH)" / "869540077640758").
+        # Stop at the next pricing line, stop keyword, or section boundary.
+        cont_parts = []
+        while i < len(lines):
+            nxt = lines[i]
+            nxt_clean = re.sub(r"\(CID:\d+\)", "", nxt).strip()
+            nxt_clean = re.sub(r"[()]", "", nxt_clean).strip()
+
+            # Stop conditions
+            if re.match(r"^(IGST|TOTAL|AMOUNT\s+CHARGEABLE|LABOUR|OUTPUT|REMARKS|DECLARATION)", nxt_clean, re.IGNORECASE):
+                break
+            if is_pricing_line(nxt_clean):
+                break
+            if re.match(r"^\d{4,8}$", nxt_clean):     # standalone HSN
+                break
+
+            # ── IMEI detection (15-digit bare OR labeled "IMEI:...") ──────
+            # Must check BEFORE the letter-check so bare numeric IMEI isn't skipped
+            imei_m = re.search(r"IMEI\s*[:\-]?\s*(\d{15})", nxt_clean, re.IGNORECASE)
+            if imei_m:
+                items[-1]["imei"] = imei_m.group(1)
+                i += 1
+                continue
+            if re.match(r"^\d{15}$", nxt_clean):
+                items[-1]["imei"] = nxt_clean
+                i += 1
+                continue
+
+            # Accept if it looks like product text (letters, model numbers)
+            if nxt_clean and re.search(r"[A-Z]{2,}", nxt_clean, re.IGNORECASE):
+                # Reject header/label lines
+                if not re.search(
+                    r"NO[\W]*\s*GOODS|^GOODS\s+AND\s+SERVICES$|^HSN|^SL[\.\s]*NO\b"
+                    r"|^INVOICE\s*NO|^DATED$|GSTIN|STATE\s*NAME",
+                    nxt_clean, re.IGNORECASE
+                ):
+                    cont_parts.append(nxt_clean)
+                    i += 1
+                    continue
+            break
+
+        if cont_parts:
+            items[-1]["description"] = items[-1]["description"] + " " + " ".join(cont_parts)
 
     return items
 
@@ -820,7 +963,7 @@ def extract_invoice_totals(text: str) -> dict:
 
     # Amount in words — first "INR ... Only" = grand total in words
     # Tax amount in words — second "INR ... Only" = tax in words
-    all_inr = re.findall(r"INR\s+[A-Z\s]+?\s+ONLY", clean)
+    all_inr             = re.findall(r"INR\s+[A-Z\s]+?\s+ONLY", clean)
     amount_in_words     = all_inr[0].strip() if len(all_inr) >= 1 else None
     tax_amount_in_words = all_inr[1].strip() if len(all_inr) >= 2 else None
 
@@ -847,10 +990,10 @@ def extract_hsn_tax_table(text: str) -> list:
     )
     for m in pattern_full.finditer(clean):
         rows.append({
-            "hsnSac":        m.group(1),
-            "taxableValue":  float(m.group(2)),
-            "taxRate":       int(m.group(3).replace("%", "")),
-            "igstAmount":    float(m.group(4)),
+            "hsnSac":         m.group(1),
+            "taxableValue":   float(m.group(2)),
+            "taxRate":        int(m.group(3).replace("%", "")),
+            "igstAmount":     float(m.group(4)),
             "totalTaxAmount": float(m.group(5)),
         })
 
@@ -859,22 +1002,19 @@ def extract_hsn_tax_table(text: str) -> list:
         pattern_short = re.compile(r"(\d{4,8})\s+(\d+\.\d{2})\s+(18%?)\s+(\d+\.\d{2})")
         for m in pattern_short.finditer(clean):
             rows.append({
-                "hsnSac":        m.group(1),
-                "taxableValue":  float(m.group(2)),
-                "taxRate":       18,
-                "igstAmount":    float(m.group(4)),
+                "hsnSac":         m.group(1),
+                "taxableValue":   float(m.group(2)),
+                "taxRate":        18,
+                "igstAmount":     float(m.group(4)),
                 "totalTaxAmount": float(m.group(4)),
             })
 
     return rows
 
 
-
-
 def extract_invoice_footer(text: str) -> dict:
-  
-    clean = re.sub(r"\n+", "\n", text.replace("\r", "").upper())
-    # Comma-stripped version for PAN / account no
+    clean    = re.sub(r"\n+", "\n", text.replace("\r", "").upper())
+    clean    = re.sub(r"\(CID:\d+\)", "", clean)   # strip OCR noise tags
     clean_nc = clean.replace(",", "")
     lines_raw = clean.split("\n")
 
@@ -889,8 +1029,6 @@ def extract_invoice_footer(text: str) -> dict:
     )
 
     # ── Bank details — extract from single line each ───────────────────────
-    # Each label appears once; we capture only the value on the SAME line.
-
     def line_val(label_re, val_re=r"(.+)$"):
         """Find label in a line; return the value on the same line only."""
         for line in lines_raw:
@@ -902,12 +1040,12 @@ def extract_invoice_footer(text: str) -> dict:
 
     account_holder = line_val(
         r"A[/\s]*C\s*HOLDER[\'S\s]*NAME",
-        r"([A-Z][A-Z\s&\.]{4,}(?:PVT\.?\s*LTD|LLP|MOTORS|WORKS|GARAGE|ENTERPRISES|SOLUTIONS|MOBILE\s*CARE|AFFRICATE[A-Z\s]*))"
+        r"([A-Z][A-Z\s&\.]{4,}(?:PVT\.?\s*LTD|LLP|MOTORS|WORKS|GARAGE|ENTERPRISES|SOLUTIONS|MOBILE\s*CARE|AFFRICATE[A-Z\s]*))",
     ) or line_val(r"ACCOUNT\s*HOLDER[\'S\s]*NAME", r"([A-Z][A-Z\s&\.]{4,})")
 
     bank_name = line_val(
         r"BANK\s*NAME",
-        r"([A-Z][A-Z\s&\.]{2,}(?:BANK|FINANCIAL|FINSERV|BANK[A-Z\s]*))"
+        r"([A-Z][A-Z\s&\.]{2,}(?:BANK|FINANCIAL|FINSERV|BANK[A-Z\s]*))",
     ) or line_val(r"\bBANK\b", r"([A-Z][A-Z\s]+(?:BANK|FINANCIAL))")
 
     account_no = (
@@ -917,37 +1055,52 @@ def extract_invoice_footer(text: str) -> dict:
 
     # IFSC: standard format is 4 alpha + 0 + 6 alphanumeric  e.g. HDFC0000186
     ifsc_code = (
-        safe(r"(?:BRANCH\s*(?:&|AND)?\s*)?IFS[C]?\s*CODE\s*[:\-]?\s*(?:[A-Z0-9\s\(\)&]+&\s*)?([A-Z]{4}0[A-Z0-9]{6})", clean_nc)
+        safe(
+            r"(?:BRANCH\s*(?:&|AND)?\s*)?IFS[C]?\s*CODE\s*[:\-]?\s*(?:[A-Z0-9\s\(\)&]+&\s*)?([A-Z]{4}0[A-Z0-9]{6})",
+            clean_nc,
+        )
         or safe(r"\b([A-Z]{4}0[A-Z0-9]{6})\b", clean_nc)
     )
 
-    # Branch: everything between "Branch & IFS Code :" and "&" or end-of-line
     branch = line_val(
         r"BRANCH\s*(?:&|AND)?\s*IFS[C]?\s*CODE",
-        r"([A-Z0-9\s\(\)]+?)(?:\s*&\s*[A-Z]{4}0[A-Z0-9]{6}|$)"
+        r"([A-Z0-9\s\(\)]+?)(?:\s*&\s*[A-Z]{4}0[A-Z0-9]{6}|$)",
     )
 
-    # ── Remarks — value on NEXT line after "Remarks:" ─────────────────────
+    # ── Remarks — collect ALL lines after label until a stop section ─────
     remarks = None
     for i, line in enumerate(lines_raw):
+        # Label-only line: "Remarks:" with nothing after
         if re.match(r"^REMARKS?\s*[:\-]?\s*$", line.strip(), re.IGNORECASE):
-            if i + 1 < len(lines_raw):
-                val = lines_raw[i + 1].strip()
-                if val and not re.search(r"COMPANY|PAN|BANK|DECLARATION", val, re.IGNORECASE):
-                    remarks = val
+            remark_lines = []
+            for j in range(i + 1, len(lines_raw)):
+                val = lines_raw[j].strip()
+                if not val:
+                    continue
+                if re.search(r"COMPANY|PAN\b|BANK|DECLARATION|AUTHORIS", val, re.IGNORECASE):
+                    break
+                remark_lines.append(val)
+            if remark_lines:
+                remarks = " | ".join(remark_lines)
             break
+        # Inline value: "Remarks: MWINKL..."
         m = re.match(r"^REMARKS?\s*[:\-]?\s*(.+)$", line.strip(), re.IGNORECASE)
         if m:
-            val = m.group(1).strip()
-            if val:
-                remarks = val
+            remark_lines = [m.group(1).strip()]
+            for j in range(i + 1, len(lines_raw)):
+                val = lines_raw[j].strip()
+                if not val:
+                    continue
+                if re.search(r"COMPANY|PAN\b|BANK|DECLARATION|AUTHORIS", val, re.IGNORECASE):
+                    break
+                remark_lines.append(val)
+            remarks = " | ".join(remark_lines)
             break
 
     # ── Declaration — first sentence only (cap at 150 chars) ──────────────
     declaration = None
     for i, line in enumerate(lines_raw):
         if re.search(r"\bDECLARATION\b", line, re.IGNORECASE):
-            # Take text after the label or from next line
             m = re.search(r"DECLARATION\s*[:\-]?\s*(.{10,})", line, re.IGNORECASE)
             if m:
                 declaration = m.group(1).strip()[:150]
@@ -1014,14 +1167,128 @@ def extract_items_multiline(text: str) -> list:
                     "rate":        rate,
                     "amount":      amount,
                     "partCode":    None,
+                    "imei":        None,
                 })
 
     return items
 
 
 # -----------------------
+# QR CODE DECODER
+# Decodes the GST e-Invoice QR (signed JWT / JSON payload)
+# PDF path  → rendered at 300 DPI via pypdfium2 (recommended, works reliably)
+# Image path → tried directly; requires min 300 DPI capture to succeed
+# -----------------------
+def _try_decode_qr_image(gray: np.ndarray, qr_det) -> str | None:
+    """
+    Try to decode a QR code from a grayscale numpy image.
+    Attempts: raw gray, QR-region crop (top-right), Otsu binary on both.
+    Returns raw string data if decoded, else None.
+    """
+    h, w = gray.shape
+
+    candidates = [
+        ("full_gray",   gray),
+        # GST e-Invoice QR is always in the top-right corner
+        ("qr_region",   gray[:int(h * 0.4), int(w * 0.5):]),
+    ]
+    # Add Otsu-binarised versions of each
+    for name, region in list(candidates):
+        _, th = cv2.threshold(region, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        candidates.append((name + "_thresh", th))
+
+    for _, candidate in candidates:
+        data, _, _ = qr_det.detectAndDecode(candidate)
+        if data:
+            return data
+
+    return None
+
+
+def _parse_qr_data(raw: str) -> dict:
+    """
+    Parse the raw QR string.
+    GST e-Invoice QR = JWT (header.payload.signature).
+    Payload is base64url-encoded JSON with invoice fields.
+    If the decoded payload contains a nested 'data' key that is itself a
+    JSON string, it is parsed and merged into the top-level dict.
+    """
+    import base64, json
+
+    parts = raw.split(".")
+    if len(parts) == 3:
+        try:
+            padded  = parts[1] + "=" * (4 - len(parts[1]) % 4)
+            decoded = base64.urlsafe_b64decode(padded)
+            result  = json.loads(decoded)
+
+            # ── Unwrap nested "data" JSON string ─────────────────────────
+            if isinstance(result.get("data"), str):
+                try:
+                    nested = json.loads(result["data"])
+                    if isinstance(nested, dict):
+                        result.pop("data")
+                        result.update(nested)
+                except (json.JSONDecodeError, ValueError):
+                    pass
+
+            return result
+        except Exception:
+            pass
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {"raw": raw}
+
+def decode_invoice_qr(file_path: str) -> dict | None:
+    
+    try:
+        import pypdfium2 as pdfium
+
+        qr_det = cv2.QRCodeDetector()
+
+        if file_path.lower().endswith(".pdf"):
+            # ── PDF path: render each page at 300 DPI ────────────────────
+            doc = pdfium.PdfDocument(file_path)
+
+            for page_idx in range(min(len(doc), 2)):
+                page   = doc[page_idx]
+                scale  = 300 / 72           # 300 DPI (PDF native unit = 72 pt)
+                bitmap = page.render(scale=scale, rotation=0)
+                pil_img = bitmap.to_pil()
+                img_np  = np.array(pil_img)
+
+                # Convert to BGR/gray for OpenCV
+                if img_np.ndim == 3 and img_np.shape[2] == 4:
+                    img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGBA2BGR)
+                else:
+                    img_bgr = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
+
+                gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+                raw  = _try_decode_qr_image(gray, qr_det)
+                if raw:
+                    doc.close()
+                    return _parse_qr_data(raw)
+
+            doc.close()
+            return None
+
+        else:
+            # ── Image path: use directly (must be high-res) ───────────────
+            img = cv2.imread(file_path)
+            if img is None:
+                return None
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            raw  = _try_decode_qr_image(gray, qr_det)
+            return _parse_qr_data(raw) if raw else None
+
+    except Exception:
+        return None
+
+
+# -----------------------
 # MAIN INVOICE PARSER
-# ✅ Now includes footer (PAN, bank) in output
+# ✅ Now includes footer (PAN, bank) and QR data in output
 # -----------------------
 def parse_invoice_dynamic(file_path: str):
     try:
@@ -1038,6 +1305,7 @@ def parse_invoice_dynamic(file_path: str):
         totals = extract_invoice_totals(raw_text)
         tax    = extract_hsn_tax_table(raw_text)
         footer = extract_invoice_footer(raw_text)
+        qr_data = decode_invoice_qr(file_path)
 
         # Fallback to multiline parser
         if not items:
@@ -1053,8 +1321,8 @@ def parse_invoice_dynamic(file_path: str):
         # Grand total fallback
         grand_total = totals.get("grandTotal")
         if not grand_total:
-            item_sum   = sum([i.get("amount", 0) or 0 for i in items])
-            tax_amount = totals.get("taxAmount") or 0
+            item_sum    = sum([i.get("amount", 0) or 0 for i in items])
+            tax_amount  = totals.get("taxAmount") or 0
             grand_total = round(item_sum + tax_amount, 2)
 
         return {
@@ -1106,6 +1374,12 @@ def parse_invoice_dynamic(file_path: str):
             "bankDetails": footer.get("bankDetails"),
             "remarks":     footer.get("remarks"),
             "declaration": footer.get("declaration"),
+
+            # ── QR code (e-Invoice signed payload) ───────────────────────────
+            # Populated when QR is decodable (requires high-res 300+ DPI image).
+            # Contains: Irn, AckNo, AckDt, SellerGstin, BuyerGstin, DocNo,
+            #           DocDt, TotInvVal, ItemCnt, MainHsnCode, Sign
+            "qrData": qr_data,
         }
 
     except Exception as e:
