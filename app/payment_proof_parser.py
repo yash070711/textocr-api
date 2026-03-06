@@ -41,31 +41,32 @@ def parse_payment_proof(ocr_lines):
         result["transaction_date"] = m.group(1).title()
         result["transaction_time"] = m.group(2)
 
-    # ------------------ Amount (FINAL ₹ FIX)
+    # ------------------ Amount (FIXED - handles amounts < 1000 correctly)
     result["amount"] = None
 
     for i, line in enumerate(texts):
-
         if "AMOUNT" in line.upper():
 
-            m = re.search(r'₹?\s*([\d,]+(?:\.\d+)?)', line)
+            # Match optional ₹ or unicode rupee, then the number
+            m = re.search(r'[₹\u20b9]?\s*([\d,]+(?:\.\d+)?)', line)
 
             if not m and i + 1 < len(texts):
-                m = re.search(r'([\d,]+(?:\.\d+)?)', texts[i+1])
+                m = re.search(r'[₹\u20b9]?\s*([\d,]+(?:\.\d+)?)', texts[i+1])
 
             if m:
                 amt = m.group(1).replace(",", "").strip()
 
-                # FIX 1: leading ₹ noise
-                if len(amt) >= 4 and amt.startswith(("2","3")):
+                # FIX 1: leading ₹ noise — ONLY strip if value is > 10000
+                # (avoids mangling small amounts like 772 OCR'd as 2772)
+                if len(amt) >= 5 and amt.startswith(("2", "3")):
                     test_val = int(float(amt))
                     if test_val > 10000:
                         amt = amt[1:]
 
-                # FIX 2: trailing zero noise
-                if len(amt) >= 4 and amt.endswith("0"):
+                # FIX 2: trailing zero noise — ONLY for large amounts
+                if len(amt) >= 5 and amt.endswith("0"):
                     test_val = int(float(amt))
-                    if test_val % 10 == 0 and test_val > 1000:
+                    if test_val % 10 == 0 and test_val > 10000:
                         amt = amt[:-1]
 
                 val = float(amt)
@@ -97,13 +98,22 @@ def parse_payment_proof(ocr_lines):
             if nxt and "UPI" not in nxt.upper() and not re.search(r'@', nxt):
                 result["payee_name"] = nxt.title()
                 break
-    # ------------------ Payee UPI ID (NEW FIX)
-    for line in texts:
-     if "TO UPI ID" in line.upper():
-        m = re.search(r'[a-z0-9.\-_]+@[a-z]{3,}', line.lower())
-        if m:
-            result["payee_upi_id"] = m.group()
-            break
+
+    # ------------------ Payee UPI ID (FIXED - also checks next line)
+    for i, line in enumerate(texts):
+        if "TO UPI ID" in line.upper():
+            # Check same line first
+            m = re.search(r'[a-z0-9.\-_]+@[a-z]{3,}', line.lower())
+            if m:
+                result["payee_upi_id"] = m.group()
+                break
+            # Fallback: check next line
+            if i + 1 < len(texts):
+                m = re.search(r'[a-z0-9.\-_]+@[a-z]{3,}', texts[i+1].lower())
+                if m:
+                    result["payee_upi_id"] = m.group()
+                    break
+
     # Fallback payee
     if not result["payee_name"]:
         for line in texts:
