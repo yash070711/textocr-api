@@ -182,9 +182,13 @@ def extract_invoice_header(text: str) -> dict:
                 return v
         return None
 
+
+
+
+
     def get_invoice_number():
         BLACKLIST = re.compile(
-            r"FLOOR|ROAD|EMAIL|GSTIN|STATE|CIN|PLACE|CONSIGNEE|BUYER",
+             r"FLOOR|ROAD|EMAIL|GSTIN|STATE|CIN|PLACE|CONSIGNEE|BUYER|E-WAY|EWAY|BILL",
             re.IGNORECASE,
         )
 
@@ -198,8 +202,8 @@ def extract_invoice_header(text: str) -> dict:
             val = m.group(1).strip()
             if not BLACKLIST.search(val):
                 val = re.split(
-                    r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER)",
-                    val,
+                   r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER|E-WAY|EWAY|BILL)",
+                   val,
                     flags=re.IGNORECASE,
                 )[0].strip()
                 if len(val) >= 3:
@@ -216,7 +220,7 @@ def extract_invoice_header(text: str) -> dict:
                 )
                 if m:
                     val = re.split(
-                        r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER)",
+                         r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER|E-WAY|EWAY|BILL)",
                         m.group(1),
                         flags=re.IGNORECASE,
                     )[0].strip()
@@ -228,7 +232,7 @@ def extract_invoice_header(text: str) -> dict:
                     m = re.search(r"([A-Z]{1,}[0-9\/\-]{2,}[A-Z0-9\/\-]*)", nxt, re.IGNORECASE)
                     if m:
                         val = re.split(
-                            r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER)",
+                            r"(?:DELIVERY|DATED|MODE|REFERENCE|DISPATCH|OTHER|E-WAY|EWAY|BILL)",
                             m.group(1),
                             flags=re.IGNORECASE,
                         )[0].strip()
@@ -1096,7 +1100,7 @@ def extract_invoice_footer(text: str) -> dict:
                 remark_lines.append(val)
             remarks = " | ".join(remark_lines)
             break
-
+            
     # ── Declaration — first sentence only (cap at 150 chars) ──────────────
     declaration = None
     for i, line in enumerate(lines_raw):
@@ -1301,10 +1305,35 @@ def parse_invoice_dynamic(file_path: str):
             return {"detected": False, "reason": "Not an invoice"}
 
         header = extract_invoice_header(raw_text)
-        items  = extract_invoice_items(raw_text)
+        items = extract_invoice_items(raw_text)
         totals = extract_invoice_totals(raw_text)
-        tax    = extract_hsn_tax_table(raw_text)
+        tax = extract_hsn_tax_table(raw_text)
         footer = extract_invoice_footer(raw_text)
+
+        # ── IMEI from remarks → assign to first item without IMEI ────────────────
+
+        remarks_text = footer.get("remarks") or ""
+        imei_in_remarks = re.search(r"\b(\d{15})\b", remarks_text)
+
+        if imei_in_remarks:
+            imei_val = imei_in_remarks.group(1)
+            for item in items:
+                if not item.get("imei"):
+                    item["imei"] = imei_val
+                    break
+            # Remove IMEI entry from remarks so it's not duplicated
+            footer["remarks"] = re.sub(r"\s*\|?\s*IMEI\s*[:\-]?\s*\d{15}", "", remarks_text).strip(" |").strip()
+
+        # ── IMEI from raw text → final fallback if still no IMEI on any item ─────
+        if not any(item.get("imei") for item in items):
+            imei_in_text = re.search(r"IMEI\s*[:\-]?\s*(\d{15})", raw_text, re.IGNORECASE)
+            if imei_in_text:
+                for item in items:
+                    if not item.get("imei"):
+                        item["imei"] = imei_in_text.group(1)
+                        break
+              # Remove IMEI entry from remarks so it's not duplicated
+            footer["remarks"] = re.sub(r"\s*\|?\s*IMEI\s*[:\-]?\s*\d{15}", "", remarks_text).strip(" |").strip()       
         qr_data = decode_invoice_qr(file_path)
 
         # Fallback to multiline parser
@@ -1313,77 +1342,75 @@ def parse_invoice_dynamic(file_path: str):
 
         if not items:
             return {
-                "detected":   False,
-                "reason":     "No items detected",
+                "detected": False,
+                "reason": "No items detected",
                 "rawPreview": raw_text[:500],
             }
 
         # Grand total fallback
         grand_total = totals.get("grandTotal")
+
         if not grand_total:
-            item_sum    = sum([i.get("amount", 0) or 0 for i in items])
-            tax_amount  = totals.get("taxAmount") or 0
+            item_sum = sum([i.get("amount", 0) or 0 for i in items])
+            tax_amount = totals.get("taxAmount") or 0
             grand_total = round(item_sum + tax_amount, 2)
 
         return {
             "detected": True,
 
             # ── e-Invoice ─────────────────────────────────────────────────────
-            "irn":     header.get("irn"),
-            "ackNo":   header.get("ackNo"),
+            "irn": header.get("irn"),
+            "ackNo": header.get("ackNo"),
             "ackDate": header.get("ackDate"),
 
             # ── Invoice identity ──────────────────────────────────────────────
             "invoiceNumber": header.get("invoiceNumber"),
-            "invoiceDate":   header.get("invoiceDate"),
+            "invoiceDate": header.get("invoiceDate"),
 
             # ── Delivery / dispatch ───────────────────────────────────────────
-            "deliveryNote":       header.get("deliveryNote"),
-            "modeOfPayment":      header.get("modeOfPayment"),
+            "deliveryNote": header.get("deliveryNote"),
+            "modeOfPayment": header.get("modeOfPayment"),
             "referenceNoAndDate": header.get("referenceNoAndDate"),
-            "buyerOrderNo":       header.get("buyerOrderNo"),
-            "dispatchDocNo":      header.get("dispatchDocNo"),
-            "dispatchedThrough":  header.get("dispatchedThrough"),
-            "destination":        header.get("destination"),
-            "termsOfDelivery":    header.get("termsOfDelivery"),
+            "buyerOrderNo": header.get("buyerOrderNo"),
+            "dispatchDocNo": header.get("dispatchDocNo"),
+            "dispatchedThrough": header.get("dispatchedThrough"),
+            "destination": header.get("destination"),
+            "termsOfDelivery": header.get("termsOfDelivery"),
 
             # ── Supply ────────────────────────────────────────────────────────
             "placeOfSupply": header.get("placeOfSupply"),
             "reverseCharge": header.get("reverseCharge"),
 
             # ── Parties ───────────────────────────────────────────────────────
-            "seller":    header.get("seller"),
+            "seller": header.get("seller"),
             "consignee": header.get("consignee"),
-            "buyer":     header.get("buyer"),
+            "buyer": header.get("buyer"),
 
             # ── Line items ────────────────────────────────────────────────────
             "items": items,
 
             # ── Totals ────────────────────────────────────────────────────────
-            "subTotal":         totals.get("subTotal"),
-            "taxAmount":        totals.get("taxAmount"),
-            "grandTotal":       grand_total,
-            "amountInWords":    totals.get("amountInWords"),
+            "subTotal": totals.get("subTotal"),
+            "taxAmount": totals.get("taxAmount"),
+            "grandTotal": grand_total,
+            "amountInWords": totals.get("amountInWords"),
             "taxAmountInWords": totals.get("taxAmountInWords"),
 
             # ── HSN tax table ─────────────────────────────────────────────────
             "taxTable": tax,
 
             # ── Footer ────────────────────────────────────────────────────────
-            "pan":         footer.get("pan"),
+            "pan": footer.get("pan"),
             "bankDetails": footer.get("bankDetails"),
-            "remarks":     footer.get("remarks"),
+            "remarks": footer.get("remarks"),
             "declaration": footer.get("declaration"),
 
-            # ── QR code (e-Invoice signed payload) ───────────────────────────
-            # Populated when QR is decodable (requires high-res 300+ DPI image).
-            # Contains: Irn, AckNo, AckDt, SellerGstin, BuyerGstin, DocNo,
-            #           DocDt, TotInvVal, ItemCnt, MainHsnCode, Sign
+            # ── QR code (e-Invoice signed payload) ────────────────────────────
             "qrData": qr_data,
         }
 
     except Exception as e:
         return {
             "detected": False,
-            "error":    str(e),
+            "error": str(e),
         }

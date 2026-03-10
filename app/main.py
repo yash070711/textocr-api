@@ -125,16 +125,18 @@ def to_dict_list(lines) -> list:
 def run_ocr(filename: str) -> list:
     """
     Smart OCR:
-    1. Try pdfplumber for PDFs (FAST)
-    2. If no text → fallback to PaddleOCR
+    1. Try pdfplumber for PDFs (FAST) — reads ALL pages
+    2. If no text → fallback to PaddleOCR on ALL pages
     Always returns list[str]
+
+    Safe for all endpoints — passbook, cheque, samsung, oppo, vivo, etc.
     """
     if filename.lower().endswith(".pdf"):
         try:
             import pdfplumber
             lines = []
             with pdfplumber.open(filename) as pdf:
-                for page in pdf.pages[:1]:
+                for page in pdf.pages:              # ← ALL pages (was [:1])
                     text = page.extract_text()
                     if text:
                         for line in text.split("\n"):
@@ -146,27 +148,32 @@ def run_ocr(filename: str) -> list:
         except Exception as e:
             print("⚠️ pdfplumber failed:", str(e))
 
-        # Fallback → render page → PaddleOCR
+        # Fallback → render ALL pages → PaddleOCR
         import fitz, tempfile
-        doc  = fitz.open(filename)
-        page = doc[0]
-        pix  = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
-        doc.close()
+        doc = fitz.open(filename)
+        all_lines = []
 
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
-        tmp.close()
-        pix.save(tmp.name)
-        try:
-            pil_img = Image.open(tmp.name).convert("RGB")
-            result  = extract_text_paddle(pil_img)
-        finally:
-            os.remove(tmp.name)
-        return result
+        for page in doc:                            # ← ALL pages (was doc[0] only)
+            pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
+            tmp.close()
+            pix.save(tmp.name)
+            try:
+                pil_img = Image.open(tmp.name).convert("RGB")
+                result  = extract_text_paddle(pil_img)
+                if isinstance(result, list):
+                    all_lines.extend(result)
+                elif isinstance(result, str):
+                    all_lines.extend([l.strip() for l in result.splitlines() if l.strip()])
+            finally:
+                os.remove(tmp.name)
+
+        doc.close()
+        return all_lines
 
     # Image case — extract_text_paddle expects a PIL Image, not a path
     pil_img = Image.open(filename).convert("RGB")
     return extract_text_paddle(pil_img)
-
 
 def run_passbook_ocr_fast(filename: str):
     if filename.lower().endswith(".pdf"):
@@ -346,18 +353,27 @@ def read_oppo_invoice(payload: OcrRequest):
     filename = None
     try:
         filename = download_file(payload.fileUrl)
-        text     = extract_text(filename)
-        if not text or not text.strip():
+
+        # run_ocr() already handles both PDF and image files:
+        #   PDF  → pdfplumber (fast) → fitz+PaddleOCR fallback
+        #   Image → PaddleOCR
+        lines = run_ocr(filename)
+
+        if not lines:
             raise ValueError("OCR returned empty text")
-        data = parse_oppo_invoice(text)
+
+        data = parse_oppo_invoice(lines)
         return {"documentname": "oppo_invoice", "extracted_data": data}
+
     except Exception as e:
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"OPPO invoice parsing failed: {str(e)}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"OPPO invoice parsing failed: {str(e)}"
+        )
     finally:
         if filename and os.path.exists(filename):
             os.remove(filename)
-
 
 @app.post("/invoice/vivo", tags=["invoice"])
 def read_vivo_invoice(payload: OcrRequest):
