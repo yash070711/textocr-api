@@ -913,7 +913,9 @@ import uuid
 import uuid as _uuid
 from datetime import datetime
 from typing import List
-
+import requests
+from requests.exceptions import ConnectionError, Timeout, RequestException
+import os, uuid
 import psutil
 import requests
 from fastapi import FastAPI, HTTPException, UploadFile, File
@@ -941,9 +943,14 @@ from app.kyc_parser import parse_kyc
 from app.vivo_invoice import parse_invoice_dynamic
 from app.excel_image_mapper import process_excel_smart
 from app.reliancepdf import extract_po
+
 # from app.whisper_service import whisper_model
 
+from app.motorola_invoice import MotorolaInvoiceReader   # ← import
 
+def parse_motorola_invoice(ocr_data):                    # ← helper
+    reader = MotorolaInvoiceReader()
+    return reader.read_from_ocr(ocr_data)
 # ─────────────────────────────────────────────
 #  APP INIT  (single instance)
 # ─────────────────────────────────────────────
@@ -962,13 +969,25 @@ os.makedirs(TEMP_DIR, exist_ok=True)
 #  SHARED OCR UTILITIES
 # ─────────────────────────────────────────────
 
+
+
 def download_file(url: str) -> str:
     url = str(url).strip().rstrip("/")
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "*/*"}
-    r = requests.get(url, headers=headers, timeout=30, allow_redirects=True)
-    if r.status_code != 200:
-        raise HTTPException(400, f"Failed to download file: {r.status_code}")
 
+    try:
+        r = requests.get(url, headers=headers, timeout=30, allow_redirects=True)
+    except ConnectionError as e:
+        raise HTTPException(status_code=502, detail=f"Cannot reach file host. Check network/DNS: {e}")
+    except Timeout:
+        raise HTTPException(status_code=504, detail="File download timed out after 30 seconds")
+    except RequestException as e:
+        raise HTTPException(status_code=500, detail=f"Unexpected request error: {e}")
+
+    if r.status_code != 200:
+        raise HTTPException(status_code=400, detail=f"Failed to download file: HTTP {r.status_code}")
+
+    # --- Content-Type detection (your existing logic, unchanged) ---
     content_type = r.headers.get("Content-Type", "").lower()
     if "pdf" in content_type:
         ext = "pdf"
@@ -981,11 +1000,15 @@ def download_file(url: str) -> str:
         if ext not in ["jpg", "jpeg", "png", "pdf"]:
             ext = "jpg"
 
+    # --- Guard against empty response ---
+    if not r.content:
+        raise HTTPException(status_code=502, detail="Downloaded file is empty")
+
     filename = os.path.join(TEMP_DIR, f"temp_{uuid.uuid4().hex}.{ext}")
     with open(filename, "wb") as f:
         f.write(r.content)
-    return filename
 
+    return filename
 
 def to_dict_list(lines) -> list:
     if not lines:
@@ -1300,7 +1323,53 @@ def read_samsung_invoice(payload: OcrRequest):
         for f in temp_files:
             if os.path.exists(f):
                 os.remove(f)
-
+@app.post("/ocr/motorola-invoice", tags=["invoice"])
+def read_motorola_invoice(payload: OcrRequest):
+    filename   = None
+    temp_files = []
+    try:
+        filename = download_file(payload.fileUrl)
+        ext      = os.path.splitext(filename)[1].lower()
+        if ext == ".pdf":
+            import pdfplumber
+            pdf_lines = []
+            with pdfplumber.open(filename) as pdf:
+                for page in pdf.pages:
+                    text = page.extract_text()
+                    if text:
+                        for line in text.split("\n"):
+                            if line.strip():
+                                pdf_lines.append(line.strip())
+            if pdf_lines:
+                result = parse_motorola_invoice(pdf_lines)
+            else:
+                print("⚠️ pdfplumber empty → falling back to PaddleOCR")
+                images  = pdf_to_images(filename)
+                all_ocr = []
+                for img in images:
+                    if isinstance(img, str):
+                        temp_files.append(img)
+                        pil_img = Image.open(img).convert("RGB")
+                    else:
+                        pil_img = img.convert("RGB")
+                    page_ocr = extract_text_paddle(pil_img)
+                    if page_ocr:
+                        all_ocr.extend(page_ocr)
+                result = parse_motorola_invoice(all_ocr)
+        else:
+            pil_img    = Image.open(filename).convert("RGB")
+            ocr_result = extract_text_paddle(pil_img)
+            result     = parse_motorola_invoice(ocr_result)
+        return {"documentname": "motorola_invoice", "extracted_data": result}
+    except Exception:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail="Motorola invoice extraction failed")
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
+        for f in temp_files:
+            if os.path.exists(f):
+                os.remove(f)
 
 # ─────────────────────────────────────────────
 #  ENDPOINTS — KYC
