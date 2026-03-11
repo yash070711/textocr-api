@@ -1,10 +1,923 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File
-import requests, uuid, os, traceback
-import time
-from typing import List
-import os, uuid, traceback, shutil, requests, time
-import shutil
+# from fastapi import FastAPI, HTTPException, UploadFile, File
+# import requests, uuid, os, traceback
+# import time
+# from typing import List
+# import os, uuid, traceback, shutil, requests, time
+# import shutil
 
+# from PIL import Image
+
+# from app.schemas import OcrRequest
+# from app.models import OcrRequest
+# from app.ocr_engine import extract_text
+# from app.cheque_parser import parse_cheque
+# from app.passbook_parser import parse_passbook
+# from app.barcode_reader import BarcodeReader
+# from app.pdf_utils import pdf_to_images, download_file, extract_pdf_text_lines
+# from app.samsung_invoice import parse_samsung_invoice
+# from app.paddle_ocr_engine import extract_text_paddle
+# from app.payment_proof_parser import parse_payment_proof
+# from app.image_preprocess import preprocess_image
+# from app.document_classifier import detect_document_type
+# from app.bank_id_parser import parse_bank_id
+# from app.hybrid_imei_reader import HybridImeiReader
+# from app.oppo_invoice import parse_oppo_invoice
+# from app.purchase_device_reader import PurchaseDeviceReader
+# from app.utils import download_file
+# from app.kyc_parser import parse_kyc
+# from app.vivo_invoice import parse_invoice_dynamic
+# from app.excel_image_mapper import process_excel_smart
+# from app.reliancepdf import extract_po
+# # from app.whisper_service import whisper_model
+# import platform
+# import psutil
+# import socket
+# import uuid as _uuid
+# import traceback
+# from datetime import datetime
+
+# from fastapi import FastAPI, HTTPException
+# from fastapi.responses import JSONResponse
+
+# app = FastAPI(title="System Configuration API", version="1.0.0")
+
+# # ─────────────────────────────────────────────
+# #  APP INIT
+# # ─────────────────────────────────────────────
+
+# app = FastAPI()
+
+# reader          = HybridImeiReader()
+# barcode_reader  = BarcodeReader()
+# purchase_reader = PurchaseDeviceReader()
+
+# TEMP_DIR = "temp"
+# os.makedirs(TEMP_DIR, exist_ok=True)
+
+
+# # ─────────────────────────────────────────────
+# #  SHARED UTILITIES
+# # ─────────────────────────────────────────────
+
+# def download_file(url: str) -> str:
+#     url = str(url).strip().rstrip("/")
+#     headers = {"User-Agent": "Mozilla/5.0", "Accept": "*/*"}
+#     r = requests.get(url, headers=headers, timeout=30, allow_redirects=True)
+#     if r.status_code != 200:
+#         raise HTTPException(400, f"Failed to download file: {r.status_code}")
+
+#     content_type = r.headers.get("Content-Type", "").lower()
+#     if "pdf" in content_type:
+#         ext = "pdf"
+#     elif "png" in content_type:
+#         ext = "png"
+#     elif "jpeg" in content_type or "jpg" in content_type:
+#         ext = "jpg"
+#     else:
+#         ext = url.split("?")[0].split(".")[-1].lower()
+#         if ext not in ["jpg", "jpeg", "png", "pdf"]:
+#             ext = "jpg"
+
+#     filename = os.path.join(TEMP_DIR, f"temp_{uuid.uuid4().hex}.{ext}")
+#     with open(filename, "wb") as f:
+#         f.write(r.content)
+#     return filename
+
+
+# def to_dict_list(lines) -> list:
+#     """
+#     Universal normalizer — converts ANY OCR output format
+#     into list[dict] that all parsers expect.
+
+#     Handles:
+#       - plain str         → split by newline
+#       - list[str]         → wrap each in {"text": ...}
+#       - list[dict]        → return as-is
+#       - list[list]        → flatten nested lists
+#     """
+#     if not lines:
+#         return []
+
+#     # Plain string → split into lines
+#     if isinstance(lines, str):
+#         return [{"text": l.strip()} for l in lines.splitlines() if l.strip()]
+
+#     if isinstance(lines, list):
+#         first = lines[0]
+
+#         # Already list[dict]
+#         if isinstance(first, dict):
+#             return lines
+
+#         # list[str]
+#         if isinstance(first, str):
+#             return [{"text": l} for l in lines if l.strip()]
+
+#         # list[list] — nested (PaddleOCR raw format)
+#         if isinstance(first, list):
+#             flat = []
+#             for item in lines:
+#                 if isinstance(item, list):
+#                     for sub in item:
+#                         if isinstance(sub, str):
+#                             flat.append({"text": sub})
+#                         elif isinstance(sub, dict):
+#                             flat.append(sub)
+#                 elif isinstance(item, str):
+#                     flat.append({"text": item})
+#                 elif isinstance(item, dict):
+#                     flat.append(item)
+#             return flat
+
+#     return []
+
+
+# def run_ocr(filename: str) -> list:
+#     """
+#     Smart OCR:
+#     1. Try pdfplumber for PDFs (FAST) — reads ALL pages
+#     2. If no text → fallback to PaddleOCR on ALL pages
+#     Always returns list[str]
+
+#     Safe for all endpoints — passbook, cheque, samsung, oppo, vivo, etc.
+#     """
+#     if filename.lower().endswith(".pdf"):
+#         try:
+#             import pdfplumber
+#             lines = []
+#             with pdfplumber.open(filename) as pdf:
+#                 for page in pdf.pages:              # ← ALL pages (was [:1])
+#                     text = page.extract_text()
+#                     if text:
+#                         for line in text.split("\n"):
+#                             if line.strip():
+#                                 lines.append(line.strip())
+#             if lines:
+#                 return lines
+#             print("⚠️ No text in PDF → fallback to OCR")
+#         except Exception as e:
+#             print("⚠️ pdfplumber failed:", str(e))
+
+#         # Fallback → render ALL pages → PaddleOCR
+#         import fitz, tempfile
+#         doc = fitz.open(filename)
+#         all_lines = []
+
+#         for page in doc:                            # ← ALL pages (was doc[0] only)
+#             pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
+#             tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
+#             tmp.close()
+#             pix.save(tmp.name)
+#             try:
+#                 pil_img = Image.open(tmp.name).convert("RGB")
+#                 result  = extract_text_paddle(pil_img)
+#                 if isinstance(result, list):
+#                     all_lines.extend(result)
+#                 elif isinstance(result, str):
+#                     all_lines.extend([l.strip() for l in result.splitlines() if l.strip()])
+#             finally:
+#                 os.remove(tmp.name)
+
+#         doc.close()
+#         return all_lines
+
+#     # Image case — extract_text_paddle expects a PIL Image, not a path
+#     pil_img = Image.open(filename).convert("RGB")
+#     return extract_text_paddle(pil_img)
+
+# def run_passbook_ocr_fast(filename: str):
+#     if filename.lower().endswith(".pdf"):
+#         pdf_lines = extract_pdf_text_lines(filename)
+#         if pdf_lines:
+#             return parse_passbook(ocr_lines=to_dict_list(pdf_lines))
+#         print("⚠️ pdfplumber empty → using OCR")
+#         pages = pdf_to_images(filename, max_pages=1)
+#         lines = extract_text(pages[0], force_deskew=False)
+#     else:
+#         lines = extract_text(filename, force_deskew=False)
+
+#     return parse_passbook(ocr_lines=to_dict_list(lines))
+
+
+# def normalize_ocr_lines(ocr_result) -> list:
+#     """Normalize OCR output to list[str]. Used by bank-id and kyc routes."""
+#     if not ocr_result:
+#         return []
+#     first = ocr_result[0]
+#     if isinstance(first, dict):
+#         return [item.get("text", "").strip() for item in ocr_result
+#                 if isinstance(item, dict) and item.get("text")]
+#     if isinstance(first, str):
+#         return [line.strip() for line in ocr_result if line.strip()]
+#     return []
+
+
+# # ─────────────────────────────────────────────
+# #  ENDPOINTS — BANK
+# # ─────────────────────────────────────────────
+
+# @app.post("/ocr/cheque", tags=["Bank"])
+# def cheque_ocr(payload: OcrRequest):
+#     filename = None
+#     try:
+#         filename = download_file(payload.fileUrl)
+#         lines    = run_ocr(filename)
+#         parsed   = parse_cheque(to_dict_list(lines))   # ← FIX: normalize before parse
+#         return {"documentname": "cheque", "extracted_data": parsed}
+#     except Exception as e:
+#         traceback.print_exc()
+#         raise HTTPException(500, str(e))
+#     finally:
+#         if filename and os.path.exists(filename):
+#             os.remove(filename)
+
+
+# @app.post("/ocr/passbook", tags=["Bank"])
+# def passbook_ocr(payload: OcrRequest):
+#     filename = None
+#     try:
+#         filename = download_file(payload.fileUrl)
+#         parsed   = run_passbook_ocr_fast(filename)     # ← FIX: normalization inside
+#         return {"documentname": "passbook", "extracted_data": parsed}
+#     except Exception as e:
+#         traceback.print_exc()
+#         raise HTTPException(500, str(e))
+#     finally:
+#         if filename and os.path.exists(filename):
+#             os.remove(filename)
+
+
+# @app.post("/ocr/bank-id", tags=["Bank"])
+# def bank_id_ocr(payload: OcrRequest):
+#     filename = None
+#     try:
+#         filename  = download_file(payload.fileUrl)
+#         raw_ocr   = extract_text(filename)
+#         ocr_lines = normalize_ocr_lines(raw_ocr)
+#         doc_type  = detect_document_type(" ".join(ocr_lines))
+#         parsed    = parse_bank_id(ocr_lines)
+#         return {
+#             "documentname":   "bank_id",
+#             "document_type":  doc_type,
+#             "extracted_data": parsed,
+#         }
+#     except Exception:
+#         traceback.print_exc()
+#         raise HTTPException(status_code=500, detail="Bank ID OCR failed")
+#     finally:
+#         if filename and os.path.exists(filename):
+#             os.remove(filename)
+
+
+# # ─────────────────────────────────────────────
+# #  ENDPOINTS — QR / BARCODE
+# # ─────────────────────────────────────────────
+
+# @app.post("/barcode/read", tags=["QR"])
+# def barcode_reader_api(payload: OcrRequest):
+#     documentname = getattr(payload, "documentname", None)
+#     if documentname and documentname != "barcode":
+#         raise HTTPException(400, "This endpoint only supports documentname = 'barcode'")
+
+#     try:
+#         filename   = download_file(payload.fileUrl)
+#         final_imei = set()
+#         final_sn   = set()
+
+#         if filename.lower().endswith(".pdf"):
+#             for img in pdf_to_images(filename):
+#                 result = barcode_reader.read(img)
+#                 final_imei.update(result["imei"])
+#                 final_sn.update(result["serial_number"])
+#         else:
+#             result = barcode_reader.read(filename)
+#             final_imei.update(result["imei"])
+#             final_sn.update(result["serial_number"])
+
+#         return {"imei": list(final_imei), "serial_number": list(final_sn)}
+
+#     except Exception as e:
+#         raise HTTPException(status_code=500, detail=str(e))
+
+
+# # ─────────────────────────────────────────────
+# #  ENDPOINTS — PAYMENT
+# # ─────────────────────────────────────────────
+
+# @app.post("/ocr/payment-proof", tags=["Payment Screen shots"])
+# def payment_proof_ocr(payload: OcrRequest):
+#     filename = None
+#     try:
+#         filename  = download_file(payload.fileUrl)
+#         ocr_lines = extract_text(filename)
+#         parsed    = parse_payment_proof(to_dict_list(ocr_lines))  # ← FIX: normalize
+#         return {"documentname": "payment_proof", "extracted_data": parsed}
+#     except Exception as e:
+#         traceback.print_exc()
+#         raise HTTPException(500, "Payment proof OCR failed")
+#     finally:
+#         if filename and os.path.exists(filename):
+#             os.remove(filename)
+
+
+# # ─────────────────────────────────────────────
+# #  ENDPOINTS — IMEI / DEVICE
+# # ─────────────────────────────────────────────
+
+# @app.post("/ocr/imei", tags=["imei"])
+# def read_imei(payload: OcrRequest):
+#     filename = None
+#     try:
+#         filename = download_file(payload.fileUrl)
+#         result   = reader.read(filename)
+#         return {"documentname": "imei", "extracted_data": result}
+#     except Exception:
+#         traceback.print_exc()
+#         raise HTTPException(status_code=500, detail="IMEI extraction failed")
+#     finally:
+#         if filename and os.path.exists(filename):
+#             os.remove(filename)
+
+
+# @app.post("/ocr/purchase-device", tags=["mobile-box"])
+# def read_purchase_device(payload: OcrRequest):
+#     filename = None
+#     try:
+#         filename = download_file(payload.fileUrl)
+#         result   = purchase_reader.read(filename)
+#         return {"documentname": "purchase_device", "extracted_data": result}
+#     except Exception:
+#         traceback.print_exc()
+#         raise HTTPException(status_code=500, detail="Purchase device extraction failed")
+#     finally:
+#         if filename and os.path.exists(filename):
+#             os.remove(filename)
+
+
+# # ─────────────────────────────────────────────
+# #  ENDPOINTS — INVOICES
+# # ─────────────────────────────────────────────
+
+# @app.post("/invoice/oppo", tags=["invoice"])
+# def read_oppo_invoice(payload: OcrRequest):
+#     filename = None
+#     try:
+#         filename = download_file(payload.fileUrl)
+
+#         # run_ocr() already handles both PDF and image files:
+#         #   PDF  → pdfplumber (fast) → fitz+PaddleOCR fallback
+#         #   Image → PaddleOCR
+#         lines = run_ocr(filename)
+
+#         if not lines:
+#             raise ValueError("OCR returned empty text")
+
+#         data = parse_oppo_invoice(lines)
+#         return {"documentname": "oppo_invoice", "extracted_data": data}
+
+#     except Exception as e:
+#         traceback.print_exc()
+#         raise HTTPException(
+#             status_code=500,
+#             detail=f"OPPO invoice parsing failed: {str(e)}"
+#         )
+#     finally:
+#         if filename and os.path.exists(filename):
+#             os.remove(filename)
+
+# @app.post("/invoice/vivo", tags=["invoice"])
+# def read_vivo_invoice(payload: OcrRequest):
+#     filename = None
+#     try:
+#         filename = download_file(payload.fileUrl)
+#         data     = parse_invoice_dynamic(filename)
+#         return {"document": "vivo_invoice", "status": "success", "data": data}
+#     except Exception as e:
+#         traceback.print_exc()
+#         return {"document": "vivo_invoice", "status": "failed", "error": str(e)}
+#     finally:
+#         if filename and os.path.exists(filename):
+#             os.remove(filename)
+
+
+# @app.post("/ocr/samsung-invoice", tags=["invoice"])
+# def read_samsung_invoice(payload: OcrRequest):
+#     """
+#     Samsung GSPN Tax Invoice extractor.
+#     PDF  → pdfplumber (fast) with PaddleOCR fallback
+#     Image → PaddleOCR directly
+#     """
+#     filename   = None
+#     temp_files = []
+
+#     try:
+#         filename = download_file(payload.fileUrl)
+#         ext      = os.path.splitext(filename)[1].lower()
+
+#         if ext == ".pdf":
+#             import pdfplumber
+#             pdf_lines = []
+#             with pdfplumber.open(filename) as pdf:
+#                 for page in pdf.pages:
+#                     text = page.extract_text()
+#                     if text:
+#                         for line in text.split("\n"):
+#                             if line.strip():
+#                                 pdf_lines.append(line.strip())
+
+#             if pdf_lines:
+#                 result = parse_samsung_invoice(pdf_lines)
+#             else:
+#                 print("⚠️ pdfplumber empty → falling back to PaddleOCR")
+#                 images  = pdf_to_images(filename)
+#                 all_ocr = []
+#                 for img in images:
+#                     if isinstance(img, str):
+#                         temp_files.append(img)
+#                         pil_img = Image.open(img).convert("RGB")
+#                     else:
+#                         pil_img = img.convert("RGB")
+#                     page_ocr = extract_text_paddle(pil_img)
+#                     if page_ocr:
+#                         all_ocr.extend(page_ocr)
+#                 result = parse_samsung_invoice(all_ocr)
+#         else:
+#             pil_img    = Image.open(filename).convert("RGB")
+#             ocr_result = extract_text_paddle(pil_img)
+#             result     = parse_samsung_invoice(ocr_result)
+
+#         return {"documentname": "samsung_invoice", "extracted_data": result}
+
+#     except Exception:
+#         traceback.print_exc()
+#         raise HTTPException(status_code=500, detail="Samsung invoice extraction failed")
+
+#     finally:
+#         if filename and os.path.exists(filename):
+#             os.remove(filename)
+#         for f in temp_files:
+#             if os.path.exists(f):
+#                 os.remove(f)
+
+
+# # ─────────────────────────────────────────────
+# #  ENDPOINTS — KYC
+# # ─────────────────────────────────────────────
+
+# @app.post("/ocr/kyc")
+# def read_kyc(payload: OcrRequest):
+#     filename = None
+#     try:
+#         filename  = download_file(payload.fileUrl)
+#         pil_img   = Image.open(filename).convert("RGB")
+#         raw_ocr   = extract_text_paddle(pil_img)
+#         ocr_lines = normalize_ocr_lines(raw_ocr)
+#         result    = parse_kyc(ocr_lines)
+#         return result
+#     except Exception:
+#         traceback.print_exc()
+#         raise HTTPException(500, "KYC extraction failed")
+#     finally:
+#         if filename and os.path.exists(filename):
+#             os.remove(filename)
+
+
+# # ─────────────────────────────────────────────
+# #  ENDPOINTS — AUDIO
+# # ─────────────────────────────────────────────
+
+# @app.post("/audio/translate", tags=["Audio-text"])
+# def read_audio(file: UploadFile = File(...), lang: str = None):
+#     temp_path = None
+#     try:
+#         temp_path = f"temp_{uuid.uuid4()}.wav"
+#         with open(temp_path, "wb") as buffer:
+#             shutil.copyfileobj(file.file, buffer)
+
+#         segs_original, info = whisper_model.transcribe(
+#             temp_path,
+#             language=lang if lang else None,
+#             task="transcribe",
+#             beam_size=1, vad_filter=True,
+#             without_timestamps=True,
+#             condition_on_previous_text=False,
+#         )
+#         original_text = " ".join([s.text for s in segs_original]).strip()
+
+#         segs_english, _ = whisper_model.transcribe(
+#             temp_path,
+#             language=info.language,
+#             task="translate",
+#             beam_size=1, vad_filter=True,
+#             without_timestamps=True,
+#             condition_on_previous_text=False,
+#         )
+#         english_text = " ".join([s.text for s in segs_english]).strip()
+
+#         return {
+#             "document": "audio_translate",
+#             "status":   "success",
+#             "data": {
+#                 "detected_language": info.language,
+#                 "original_text":     original_text,
+#                 "english_text":      english_text,
+#             },
+#         }
+#     except Exception as e:
+#         traceback.print_exc()
+#         return {"document": "audio_translate", "status": "failed", "error": str(e)}
+#     finally:
+#         if temp_path and os.path.exists(temp_path):
+#             os.remove(temp_path)
+
+
+# # ─────────────────────────────────────────────
+# #  ENDPOINTS — RELIANCE / EXCEL
+# # ─────────────────────────────────────────────
+
+# @app.post("/ocr/excel-only", tags=["Reliance"])
+# def excel_only(excel_file: UploadFile = File(...)):
+#     path = f"temp_{excel_file.filename}"
+#     with open(path, "wb") as f:
+#         shutil.copyfileobj(excel_file.file, f)
+#     result = process_excel_smart(path)
+#     return {"status": "success", "data": result}
+
+
+# @app.post("/ocr/purchase-order", tags=["Reliance"])
+# def purchase_order(pdf_file: UploadFile = File(...)):
+#     if not pdf_file.filename.lower().endswith(".pdf"):
+#         raise HTTPException(400, "Invalid file type. Please upload a .pdf file.")
+
+#     path = f"temp_{pdf_file.filename}"
+#     try:
+#         with open(path, "wb") as f:
+#             shutil.copyfileobj(pdf_file.file, f)
+#         result = extract_po(path)
+#         return {"status": "success", "data": result}
+#     except Exception as e:
+#         raise HTTPException(status_code=500, detail=f"Extraction failed: {str(e)}")
+#     finally:
+#         if os.path.exists(path):
+#             os.remove(path)
+
+# # ═══════════════════════════════════════════════════════════════════
+# #  SYSTEM CONFIGURATION — helpers
+# # ═══════════════════════════════════════════════════════════════════
+
+# def get_size(bytes_val: int, suffix: str = "B") -> str:
+#     factor = 1024
+#     for unit in ["", "K", "M", "G", "T", "P"]:
+#         if bytes_val < factor:
+#             return f"{bytes_val:.2f} {unit}{suffix}"
+#         bytes_val /= factor
+#     return str(bytes_val)
+
+
+# def get_os_info() -> dict:
+#     uname = platform.uname()
+#     return {
+#         "os":             uname.system,
+#         "os_version":     uname.version,
+#         "os_release":     uname.release,
+#         "node_name":      uname.node,
+#         "python_version": platform.python_version(),
+#         "boot_time":      datetime.fromtimestamp(psutil.boot_time()).strftime("%Y-%m-%d %H:%M:%S"),
+#     }
+
+
+# def get_cpu_info() -> dict:
+#     cpu_freq = psutil.cpu_freq()
+#     per_core = psutil.cpu_percent(percpu=True, interval=1)
+#     return {
+#         "processor":            platform.processor(),
+#         "architecture":         platform.machine(),
+#         "physical_cores":       psutil.cpu_count(logical=False),
+#         "logical_cores":        psutil.cpu_count(logical=True),
+#         "max_frequency_mhz":    round(cpu_freq.max, 2)     if cpu_freq else None,
+#         "min_frequency_mhz":    round(cpu_freq.min, 2)     if cpu_freq else None,
+#         "current_frequency_mhz":round(cpu_freq.current, 2) if cpu_freq else None,
+#         "cpu_usage_percent":    psutil.cpu_percent(interval=1),
+#         "per_core_usage":       {f"core_{i+1}": pct for i, pct in enumerate(per_core)},
+#     }
+
+
+# def get_memory_info() -> dict:
+#     vm   = psutil.virtual_memory()
+#     swap = psutil.swap_memory()
+#     return {
+#         "ram":  {"total": get_size(vm.total),   "available": get_size(vm.available),
+#                  "used":  get_size(vm.used),    "percent":   vm.percent},
+#         "swap": {"total": get_size(swap.total), "used":      get_size(swap.used),
+#                  "free":  get_size(swap.free),  "percent":   swap.percent},
+#     }
+
+
+# def get_disk_info() -> dict:
+#     partitions = []
+#     for p in psutil.disk_partitions():
+#         info = {"device": p.device, "mount_point": p.mountpoint, "file_system": p.fstype}
+#         try:
+#             usage = psutil.disk_usage(p.mountpoint)
+#             info.update({"total": get_size(usage.total), "used": get_size(usage.used),
+#                          "free":  get_size(usage.free),  "usage_percent": usage.percent})
+#         except PermissionError:
+#             info["error"] = "Permission denied"
+#         partitions.append(info)
+#     disk_io = psutil.disk_io_counters()
+#     return {
+#         "partitions": partitions,
+#         "io": {"total_read":  get_size(disk_io.read_bytes)  if disk_io else None,
+#                "total_write": get_size(disk_io.write_bytes) if disk_io else None},
+#     }
+
+
+# def get_network_info() -> dict:
+#     try:
+#         ip = socket.gethostbyname(socket.gethostname())
+#     except Exception:
+#         ip = "Unavailable"
+
+#     mac = ":".join(["{:02x}".format((_uuid.getnode() >> i) & 0xFF)
+#                     for i in range(0, 8 * 6, 8)][::-1])
+#     net_io = psutil.net_io_counters()
+#     interfaces = {}
+#     for iface, addrs in psutil.net_if_addrs().items():
+#         iface_info = {"ipv4": [], "ipv6": []}
+#         for addr in addrs:
+#             if addr.family == socket.AF_INET:
+#                 iface_info["ipv4"].append({"address": addr.address, "netmask": addr.netmask})
+#             elif addr.family == socket.AF_INET6:
+#                 iface_info["ipv6"].append({"address": addr.address})
+#         interfaces[iface] = iface_info
+#     return {
+#         "hostname":       socket.gethostname(),
+#         "ip_address":     ip,
+#         "mac_address":    mac,
+#         "bytes_sent":     get_size(net_io.bytes_sent),
+#         "bytes_received": get_size(net_io.bytes_recv),
+#         "interfaces":     interfaces,
+#     }
+
+
+# def get_battery_info() -> dict | None:
+#     battery = psutil.sensors_battery()
+#     if not battery:
+#         return None
+#     info = {"percent": round(battery.percent, 1), "power_plugged": battery.power_plugged,
+#             "time_remaining": None}
+#     if battery.secsleft not in (psutil.POWER_TIME_UNLIMITED, psutil.POWER_TIME_UNKNOWN) \
+#             and not battery.power_plugged:
+#         mins, _ = divmod(battery.secsleft, 60)
+#         hrs, mins = divmod(mins, 60)
+#         info["time_remaining"] = f"{hrs}h {mins}m"
+#     return info
+
+
+# def get_temperature_info() -> dict | None:
+#     try:
+#         temps = psutil.sensors_temperatures()
+#         if not temps:
+#             return None
+#         return {name: [{"label": e.label or "N/A", "current_celsius": e.current}
+#                         for e in entries]
+#                 for name, entries in temps.items()}
+#     except AttributeError:
+#         return None
+
+
+# def get_internet_speed() -> dict:
+#     DOWNLOAD_URL = "http://ipv4.download.thinkbroadband.com/5MB.zip"
+#     UPLOAD_URL   = "http://httpbin.org/post"
+#     TIMEOUT      = 10
+#     UPLOAD_BYTES = 1 * 1024 * 1024
+
+#     download_mbps = upload_mbps = latency_ms = error = None
+
+#     # Latency
+#     try:
+#         req = urllib.request.Request("http://www.google.com", method="HEAD")
+#         start = time.perf_counter()
+#         urllib.request.urlopen(req, timeout=5)
+#         latency_ms = round((time.perf_counter() - start) * 1000, 2)
+#     except Exception:
+#         pass
+
+#     # Download
+#     try:
+#         start    = time.perf_counter()
+#         response = urllib.request.urlopen(DOWNLOAD_URL, timeout=TIMEOUT)
+#         data     = response.read()
+#         elapsed  = time.perf_counter() - start
+#         download_mbps = round((len(data) / (1024 * 1024) * 8) / elapsed, 2)
+#     except Exception as e:
+#         error = str(e)
+
+#     # Upload
+#     try:
+#         payload = b"0" * UPLOAD_BYTES
+#         req     = urllib.request.Request(UPLOAD_URL, data=payload, method="POST",
+#                                          headers={"Content-Type": "application/octet-stream"})
+#         start   = time.perf_counter()
+#         urllib.request.urlopen(req, timeout=TIMEOUT)
+#         elapsed = time.perf_counter() - start
+#         upload_mbps = round((UPLOAD_BYTES / (1024 * 1024) * 8) / elapsed, 2)
+#     except Exception:
+#         pass
+
+#     def rate_speed(mbps):
+#         if mbps is None: return "No Internet / Unreachable"
+#         if mbps >= 50:   return "Excellent"
+#         if mbps >= 20:   return "Good"
+#         if mbps >= 5:    return "Average"
+#         if mbps >= 1:    return "Poor"
+#         return "Very Poor"
+
+#     def rate_latency(ms):
+#         if ms is None: return "Unavailable"
+#         if ms < 20:    return "Excellent"
+#         if ms < 50:    return "Good"
+#         if ms < 100:   return "Average"
+#         if ms < 200:   return "Poor"
+#         return "Very Poor"
+
+#     overall = rate_speed(download_mbps)
+#     return {
+#         "download_mbps":   download_mbps,
+#         "upload_mbps":     upload_mbps,
+#         "latency_ms":      latency_ms,
+#         "download_rating": rate_speed(download_mbps),
+#         "upload_rating":   rate_speed(upload_mbps),
+#         "latency_rating":  rate_latency(latency_ms),
+#         "overall_rating":  overall,
+#         "summary": (
+#             f"Your internet is {overall.upper()}. "
+#             f"Download: {download_mbps} Mbps, Upload: {upload_mbps} Mbps, Latency: {latency_ms} ms."
+#             if download_mbps else
+#             "Could not reach test servers. Check your connection."
+#         ),
+#         "error": error,
+#     }
+
+
+# def get_chrome_tabs() -> dict:
+#     """
+#     Read open tabs from Google Chrome's session SQLite DB (Chrome 114+).
+#     Falls back to History DB if session files are unavailable.
+#     Returns a dict with per-profile tab lists and a total count.
+#     """
+#     system = platform.system()
+#     if system == "Windows":
+#         base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "User Data")
+#     elif system == "Darwin":
+#         base = os.path.expanduser("~/Library/Application Support/Google/Chrome")
+#     else:
+#         base = os.path.expanduser("~/.config/google-chrome")
+
+#     if not os.path.isdir(base):
+#         return {"error": f"Chrome User Data folder not found at: {base}",
+#                 "profiles": {}, "total_tabs": 0}
+
+#     profiles_found = {}
+#     total_tabs = 0
+
+#     for entry in ["Default"] + [f"Profile {i}" for i in range(1, 20)]:
+#         profile_path = os.path.join(base, entry)
+#         if not os.path.isdir(profile_path):
+#             continue
+
+#         tabs = []
+
+#         # Method 1 & 2: Current / Last Session + Tabs (SQLite, Chrome 114+)
+#         for fname in ("Current Tabs", "Current Session", "Last Tabs", "Last Session"):
+#             db_path = os.path.join(profile_path, fname)
+#             if not os.path.exists(db_path):
+#                 continue
+#             tmp = None
+#             try:
+#                 tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
+#                 tmp.close()
+#                 shutil.copy2(db_path, tmp.name)
+#                 conn = sqlite3.connect(tmp.name)
+#                 cursor = conn.cursor()
+#                 for table in ("urls", "tabs"):
+#                     try:
+#                         cursor.execute(f"SELECT url, title FROM {table}")
+#                         for url, title in cursor.fetchall():
+#                             if url and not url.startswith("chrome://"):
+#                                 tabs.append({"title": title or "(No Title)", "url": url})
+#                     except sqlite3.OperationalError:
+#                         pass
+#                 conn.close()
+#             except Exception:
+#                 pass
+#             finally:
+#                 if tmp and os.path.exists(tmp.name):
+#                     os.remove(tmp.name)
+#             if tabs:
+#                 break
+
+#         # Method 3: History DB fallback (last 20 visited URLs)
+#         if not tabs:
+#             history_path = os.path.join(profile_path, "History")
+#             if os.path.exists(history_path):
+#                 tmp = None
+#                 try:
+#                     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
+#                     tmp.close()
+#                     shutil.copy2(history_path, tmp.name)
+#                     conn = sqlite3.connect(tmp.name)
+#                     cursor = conn.cursor()
+#                     cursor.execute("""
+#                         SELECT url, title FROM urls
+#                         WHERE last_visit_time > 0
+#                         ORDER BY last_visit_time DESC LIMIT 20
+#                     """)
+#                     for url, title in cursor.fetchall():
+#                         if url and not url.startswith("chrome://"):
+#                             tabs.append({"title": title or "(No Title)", "url": url})
+#                     conn.close()
+#                 except Exception:
+#                     pass
+#                 finally:
+#                     if tmp and os.path.exists(tmp.name):
+#                         os.remove(tmp.name)
+
+#         # Deduplicate
+#         seen, unique = set(), []
+#         for t in tabs:
+#             if t["url"] not in seen:
+#                 seen.add(t["url"])
+#                 unique.append(t)
+
+#         if unique:
+#             profiles_found[entry] = unique
+#             total_tabs += len(unique)
+
+#     return {
+#         "total_tabs": total_tabs,
+#         "note": "Live tabs shown if Chrome is open; falls back to recent history otherwise.",
+#         "profiles": profiles_found,
+#     }
+
+
+# # ═══════════════════════════════════════════════════════════════════
+# #  SYSTEM CONFIG — collector + endpoint
+# # ═══════════════════════════════════════════════════════════════════
+
+# def run_system_config() -> dict:
+#     return {
+#         "generated_at":   datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+#         "os":             get_os_info(),
+#         "cpu":            get_cpu_info(),
+#         "memory":         get_memory_info(),
+#         "disk":           get_disk_info(),
+#         "network":        get_network_info(),
+#         "internet_speed": get_internet_speed(),
+#         "chrome_tabs":    get_chrome_tabs(),
+#         "battery":        get_battery_info(),
+#         "temperature":    get_temperature_info(),
+#     }
+
+
+# @app.get("/system/config", tags=["System"])
+# def system_config():
+#     """
+#     Full system report: OS, CPU, Memory, Disk, Network,
+#     Internet Speed (rated Good/Average/Poor), Chrome Tabs, Battery, Temperature.
+#     """
+#     try:
+#         parsed = run_system_config()
+#         return {"document_name": "system_config", "extracted_data": parsed}
+#     except Exception as e:
+#         traceback.print_exc()
+#         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  main.py  —  OCR API  +  System Configuration
+# ═══════════════════════════════════════════════════════════════════
+
+# ─────────────────────────────────────────────
+#  ALL IMPORTS — fixed, deduplicated, ordered
+# ─────────────────────────────────────────────
+import os
+import json
+import platform
+import socket
+import time
+import traceback
+import urllib.request
+import urllib.error
+import uuid
+import uuid as _uuid
+from datetime import datetime
+from typing import List
+
+import psutil
+import requests
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.responses import JSONResponse
 from PIL import Image
 
 from app.schemas import OcrRequest
@@ -32,10 +945,10 @@ from app.reliancepdf import extract_po
 
 
 # ─────────────────────────────────────────────
-#  APP INIT
+#  APP INIT  (single instance)
 # ─────────────────────────────────────────────
 
-app = FastAPI()
+app = FastAPI(title="OCR + System Config API", version="2.0.0")
 
 reader          = HybridImeiReader()
 barcode_reader  = BarcodeReader()
@@ -46,7 +959,7 @@ os.makedirs(TEMP_DIR, exist_ok=True)
 
 
 # ─────────────────────────────────────────────
-#  SHARED UTILITIES
+#  SHARED OCR UTILITIES
 # ─────────────────────────────────────────────
 
 def download_file(url: str) -> str:
@@ -75,35 +988,16 @@ def download_file(url: str) -> str:
 
 
 def to_dict_list(lines) -> list:
-    """
-    Universal normalizer — converts ANY OCR output format
-    into list[dict] that all parsers expect.
-
-    Handles:
-      - plain str         → split by newline
-      - list[str]         → wrap each in {"text": ...}
-      - list[dict]        → return as-is
-      - list[list]        → flatten nested lists
-    """
     if not lines:
         return []
-
-    # Plain string → split into lines
     if isinstance(lines, str):
         return [{"text": l.strip()} for l in lines.splitlines() if l.strip()]
-
     if isinstance(lines, list):
         first = lines[0]
-
-        # Already list[dict]
         if isinstance(first, dict):
             return lines
-
-        # list[str]
         if isinstance(first, str):
             return [{"text": l} for l in lines if l.strip()]
-
-        # list[list] — nested (PaddleOCR raw format)
         if isinstance(first, list):
             flat = []
             for item in lines:
@@ -118,25 +1012,16 @@ def to_dict_list(lines) -> list:
                 elif isinstance(item, dict):
                     flat.append(item)
             return flat
-
     return []
 
 
 def run_ocr(filename: str) -> list:
-    """
-    Smart OCR:
-    1. Try pdfplumber for PDFs (FAST) — reads ALL pages
-    2. If no text → fallback to PaddleOCR on ALL pages
-    Always returns list[str]
-
-    Safe for all endpoints — passbook, cheque, samsung, oppo, vivo, etc.
-    """
     if filename.lower().endswith(".pdf"):
         try:
             import pdfplumber
             lines = []
             with pdfplumber.open(filename) as pdf:
-                for page in pdf.pages:              # ← ALL pages (was [:1])
+                for page in pdf.pages:
                     text = page.extract_text()
                     if text:
                         for line in text.split("\n"):
@@ -148,12 +1033,10 @@ def run_ocr(filename: str) -> list:
         except Exception as e:
             print("⚠️ pdfplumber failed:", str(e))
 
-        # Fallback → render ALL pages → PaddleOCR
-        import fitz, tempfile
+        import fitz
         doc = fitz.open(filename)
         all_lines = []
-
-        for page in doc:                            # ← ALL pages (was doc[0] only)
+        for page in doc:
             pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
             tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
             tmp.close()
@@ -167,13 +1050,12 @@ def run_ocr(filename: str) -> list:
                     all_lines.extend([l.strip() for l in result.splitlines() if l.strip()])
             finally:
                 os.remove(tmp.name)
-
         doc.close()
         return all_lines
 
-    # Image case — extract_text_paddle expects a PIL Image, not a path
     pil_img = Image.open(filename).convert("RGB")
     return extract_text_paddle(pil_img)
+
 
 def run_passbook_ocr_fast(filename: str):
     if filename.lower().endswith(".pdf"):
@@ -185,12 +1067,10 @@ def run_passbook_ocr_fast(filename: str):
         lines = extract_text(pages[0], force_deskew=False)
     else:
         lines = extract_text(filename, force_deskew=False)
-
     return parse_passbook(ocr_lines=to_dict_list(lines))
 
 
 def normalize_ocr_lines(ocr_result) -> list:
-    """Normalize OCR output to list[str]. Used by bank-id and kyc routes."""
     if not ocr_result:
         return []
     first = ocr_result[0]
@@ -212,7 +1092,7 @@ def cheque_ocr(payload: OcrRequest):
     try:
         filename = download_file(payload.fileUrl)
         lines    = run_ocr(filename)
-        parsed   = parse_cheque(to_dict_list(lines))   # ← FIX: normalize before parse
+        parsed   = parse_cheque(to_dict_list(lines))
         return {"documentname": "cheque", "extracted_data": parsed}
     except Exception as e:
         traceback.print_exc()
@@ -227,7 +1107,7 @@ def passbook_ocr(payload: OcrRequest):
     filename = None
     try:
         filename = download_file(payload.fileUrl)
-        parsed   = run_passbook_ocr_fast(filename)     # ← FIX: normalization inside
+        parsed   = run_passbook_ocr_fast(filename)
         return {"documentname": "passbook", "extracted_data": parsed}
     except Exception as e:
         traceback.print_exc()
@@ -246,11 +1126,7 @@ def bank_id_ocr(payload: OcrRequest):
         ocr_lines = normalize_ocr_lines(raw_ocr)
         doc_type  = detect_document_type(" ".join(ocr_lines))
         parsed    = parse_bank_id(ocr_lines)
-        return {
-            "documentname":   "bank_id",
-            "document_type":  doc_type,
-            "extracted_data": parsed,
-        }
+        return {"documentname": "bank_id", "document_type": doc_type, "extracted_data": parsed}
     except Exception:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail="Bank ID OCR failed")
@@ -268,12 +1144,10 @@ def barcode_reader_api(payload: OcrRequest):
     documentname = getattr(payload, "documentname", None)
     if documentname and documentname != "barcode":
         raise HTTPException(400, "This endpoint only supports documentname = 'barcode'")
-
     try:
         filename   = download_file(payload.fileUrl)
         final_imei = set()
         final_sn   = set()
-
         if filename.lower().endswith(".pdf"):
             for img in pdf_to_images(filename):
                 result = barcode_reader.read(img)
@@ -283,9 +1157,7 @@ def barcode_reader_api(payload: OcrRequest):
             result = barcode_reader.read(filename)
             final_imei.update(result["imei"])
             final_sn.update(result["serial_number"])
-
         return {"imei": list(final_imei), "serial_number": list(final_sn)}
-
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -300,7 +1172,7 @@ def payment_proof_ocr(payload: OcrRequest):
     try:
         filename  = download_file(payload.fileUrl)
         ocr_lines = extract_text(filename)
-        parsed    = parse_payment_proof(to_dict_list(ocr_lines))  # ← FIX: normalize
+        parsed    = parse_payment_proof(to_dict_list(ocr_lines))
         return {"documentname": "payment_proof", "extracted_data": parsed}
     except Exception as e:
         traceback.print_exc()
@@ -353,27 +1225,18 @@ def read_oppo_invoice(payload: OcrRequest):
     filename = None
     try:
         filename = download_file(payload.fileUrl)
-
-        # run_ocr() already handles both PDF and image files:
-        #   PDF  → pdfplumber (fast) → fitz+PaddleOCR fallback
-        #   Image → PaddleOCR
-        lines = run_ocr(filename)
-
+        lines    = run_ocr(filename)
         if not lines:
             raise ValueError("OCR returned empty text")
-
         data = parse_oppo_invoice(lines)
         return {"documentname": "oppo_invoice", "extracted_data": data}
-
     except Exception as e:
         traceback.print_exc()
-        raise HTTPException(
-            status_code=500,
-            detail=f"OPPO invoice parsing failed: {str(e)}"
-        )
+        raise HTTPException(status_code=500, detail=f"OPPO invoice parsing failed: {str(e)}")
     finally:
         if filename and os.path.exists(filename):
             os.remove(filename)
+
 
 @app.post("/invoice/vivo", tags=["invoice"])
 def read_vivo_invoice(payload: OcrRequest):
@@ -392,18 +1255,11 @@ def read_vivo_invoice(payload: OcrRequest):
 
 @app.post("/ocr/samsung-invoice", tags=["invoice"])
 def read_samsung_invoice(payload: OcrRequest):
-    """
-    Samsung GSPN Tax Invoice extractor.
-    PDF  → pdfplumber (fast) with PaddleOCR fallback
-    Image → PaddleOCR directly
-    """
     filename   = None
     temp_files = []
-
     try:
         filename = download_file(payload.fileUrl)
         ext      = os.path.splitext(filename)[1].lower()
-
         if ext == ".pdf":
             import pdfplumber
             pdf_lines = []
@@ -414,7 +1270,6 @@ def read_samsung_invoice(payload: OcrRequest):
                         for line in text.split("\n"):
                             if line.strip():
                                 pdf_lines.append(line.strip())
-
             if pdf_lines:
                 result = parse_samsung_invoice(pdf_lines)
             else:
@@ -435,13 +1290,10 @@ def read_samsung_invoice(payload: OcrRequest):
             pil_img    = Image.open(filename).convert("RGB")
             ocr_result = extract_text_paddle(pil_img)
             result     = parse_samsung_invoice(ocr_result)
-
         return {"documentname": "samsung_invoice", "extracted_data": result}
-
     except Exception:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail="Samsung invoice extraction failed")
-
     finally:
         if filename and os.path.exists(filename):
             os.remove(filename)
@@ -483,35 +1335,22 @@ def read_audio(file: UploadFile = File(...), lang: str = None):
         temp_path = f"temp_{uuid.uuid4()}.wav"
         with open(temp_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
-
         segs_original, info = whisper_model.transcribe(
-            temp_path,
-            language=lang if lang else None,
-            task="transcribe",
-            beam_size=1, vad_filter=True,
-            without_timestamps=True,
+            temp_path, language=lang if lang else None, task="transcribe",
+            beam_size=1, vad_filter=True, without_timestamps=True,
             condition_on_previous_text=False,
         )
         original_text = " ".join([s.text for s in segs_original]).strip()
-
         segs_english, _ = whisper_model.transcribe(
-            temp_path,
-            language=info.language,
-            task="translate",
-            beam_size=1, vad_filter=True,
-            without_timestamps=True,
+            temp_path, language=info.language, task="translate",
+            beam_size=1, vad_filter=True, without_timestamps=True,
             condition_on_previous_text=False,
         )
         english_text = " ".join([s.text for s in segs_english]).strip()
-
         return {
-            "document": "audio_translate",
-            "status":   "success",
-            "data": {
-                "detected_language": info.language,
-                "original_text":     original_text,
-                "english_text":      english_text,
-            },
+            "document": "audio_translate", "status": "success",
+            "data": {"detected_language": info.language,
+                     "original_text": original_text, "english_text": english_text},
         }
     except Exception as e:
         traceback.print_exc()
@@ -538,7 +1377,6 @@ def excel_only(excel_file: UploadFile = File(...)):
 def purchase_order(pdf_file: UploadFile = File(...)):
     if not pdf_file.filename.lower().endswith(".pdf"):
         raise HTTPException(400, "Invalid file type. Please upload a .pdf file.")
-
     path = f"temp_{pdf_file.filename}"
     try:
         with open(path, "wb") as f:
@@ -552,702 +1390,290 @@ def purchase_order(pdf_file: UploadFile = File(...)):
             os.remove(path)
 
 
+# ═══════════════════════════════════════════════════════════════════
+#  SYSTEM CONFIGURATION HELPERS
+# ═══════════════════════════════════════════════════════════════════
+
+def get_size(bytes_val: int, suffix: str = "B") -> str:
+    factor = 1024
+    for unit in ["", "K", "M", "G", "T", "P"]:
+        if bytes_val < factor:
+            return f"{bytes_val:.2f} {unit}{suffix}"
+        bytes_val /= factor
+    return str(bytes_val)
+
+
+def get_os_info() -> dict:
+    uname = platform.uname()
+    return {
+        "os":             uname.system,
+        "os_version":     uname.version,
+        "os_release":     uname.release,
+        "node_name":      uname.node,
+        "python_version": platform.python_version(),
+        "boot_time":      datetime.fromtimestamp(psutil.boot_time()).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def get_cpu_info() -> dict:
+    cpu_freq = psutil.cpu_freq()
+    per_core = psutil.cpu_percent(percpu=True, interval=1)
+    return {
+        "processor":             platform.processor(),
+        "architecture":          platform.machine(),
+        "physical_cores":        psutil.cpu_count(logical=False),
+        "logical_cores":         psutil.cpu_count(logical=True),
+        "max_frequency_mhz":     round(cpu_freq.max, 2)     if cpu_freq else None,
+        "min_frequency_mhz":     round(cpu_freq.min, 2)     if cpu_freq else None,
+        "current_frequency_mhz": round(cpu_freq.current, 2) if cpu_freq else None,
+        "cpu_usage_percent":     psutil.cpu_percent(interval=1),
+        "per_core_usage":        {f"core_{i+1}": pct for i, pct in enumerate(per_core)},
+    }
+
+
+def get_memory_info() -> dict:
+    vm   = psutil.virtual_memory()
+    swap = psutil.swap_memory()
+    return {
+        "ram":  {"total": get_size(vm.total),   "available": get_size(vm.available),
+                 "used":  get_size(vm.used),    "percent":   vm.percent},
+        "swap": {"total": get_size(swap.total), "used":      get_size(swap.used),
+                 "free":  get_size(swap.free),  "percent":   swap.percent},
+    }
+
+
+def get_disk_info() -> dict:
+    partitions = []
+    for p in psutil.disk_partitions():
+        info = {"device": p.device, "mount_point": p.mountpoint, "file_system": p.fstype}
+        try:
+            usage = psutil.disk_usage(p.mountpoint)
+            info.update({"total": get_size(usage.total), "used": get_size(usage.used),
+                         "free":  get_size(usage.free),  "usage_percent": usage.percent})
+        except PermissionError:
+            info["error"] = "Permission denied"
+        partitions.append(info)
+    disk_io = psutil.disk_io_counters()
+    return {
+        "partitions": partitions,
+        "io": {"total_read":  get_size(disk_io.read_bytes)  if disk_io else None,
+               "total_write": get_size(disk_io.write_bytes) if disk_io else None},
+    }
+
+
+def get_network_info() -> dict:
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+    except Exception:
+        ip = "Unavailable"
+    mac = ":".join(["{:02x}".format((_uuid.getnode() >> i) & 0xFF)
+                    for i in range(0, 8 * 6, 8)][::-1])
+    net_io = psutil.net_io_counters()
+    interfaces = {}
+    for iface, addrs in psutil.net_if_addrs().items():
+        iface_info = {"ipv4": [], "ipv6": []}
+        for addr in addrs:
+            if addr.family == socket.AF_INET:
+                iface_info["ipv4"].append({"address": addr.address, "netmask": addr.netmask})
+            elif addr.family == socket.AF_INET6:
+                iface_info["ipv6"].append({"address": addr.address})
+        interfaces[iface] = iface_info
+    return {
+        "hostname":       socket.gethostname(),
+        "ip_address":     ip,
+        "mac_address":    mac,
+        "bytes_sent":     get_size(net_io.bytes_sent),
+        "bytes_received": get_size(net_io.bytes_recv),
+        "interfaces":     interfaces,
+    }
+
+
+def get_battery_info() -> dict | None:
+    battery = psutil.sensors_battery()
+    if not battery:
+        return None
+    info = {"percent": round(battery.percent, 1), "power_plugged": battery.power_plugged,
+            "time_remaining": None}
+    if battery.secsleft not in (psutil.POWER_TIME_UNLIMITED, psutil.POWER_TIME_UNKNOWN) \
+            and not battery.power_plugged:
+        mins, _ = divmod(battery.secsleft, 60)
+        hrs, mins = divmod(mins, 60)
+        info["time_remaining"] = f"{hrs}h {mins}m"
+    return info
+
+
+def get_temperature_info() -> dict | None:
+    try:
+        temps = psutil.sensors_temperatures()
+        if not temps:
+            return None
+        return {name: [{"label": e.label or "N/A", "current_celsius": e.current}
+                       for e in entries]
+                for name, entries in temps.items()}
+    except AttributeError:
+        return None
+
+
+def get_internet_speed() -> dict:
+    """
+    Uses the official speedtest-cli library (Speedtest.net infrastructure)
+    for accurate download speed, upload speed, ping, jitter, and ISP info.
+
+    Install once:  pip install speedtest-cli
+    """
+
+    # ── Rating helpers ────────────────────────────────────────────
+    def rate_speed(mbps):
+        if mbps is None: return "No Internet / Unreachable"
+        if mbps >= 100:  return "Excellent"
+        if mbps >= 50:   return "Good"
+        if mbps >= 20:   return "Average"
+        if mbps >= 5:    return "Poor"
+        return "Very Poor"
+
+    def rate_latency(ms):
+        if ms is None: return "Unavailable"
+        if ms < 10:    return "Excellent"
+        if ms < 30:    return "Good"
+        if ms < 60:    return "Average"
+        if ms < 100:   return "Poor"
+        return "Very Poor"
+
+    def speed_tip(mbps):
+        if mbps is None:   return "No connection detected."
+        if mbps >= 100:    return "Ultra-fast — perfect for 4K/8K streaming, gaming & large uploads."
+        if mbps >= 50:     return "Very fast — great for HD streaming, video calls & remote work."
+        if mbps >= 20:     return "Good — handles HD streaming and most daily tasks."
+        if mbps >= 5:      return "Average — suitable for SD streaming; may lag on HD/video calls."
+        if mbps >= 1:      return "Slow — basic browsing works but expect delays."
+        return "Very slow — check your router or contact your ISP."
+
+    try:
+        import speedtest as st_lib
+    except ImportError:
+        return {
+            "error": "speedtest-cli not installed. Run: pip install speedtest-cli",
+            "download_mbps": None, "upload_mbps": None,
+            "ping_ms": None, "jitter_ms": None,
+            "overall_rating": "Unavailable",
+        }
+
+    try:
+        print("⏳ Running Speedtest.net test — this may take 15–30 seconds...")
+
+        st = st_lib.Speedtest(secure=True)
+        st.get_best_server()          # picks closest/fastest Speedtest.net server
+
+        # ── Run tests ────────────────────────────────────────────
+        st.download(threads=4)
+        st.upload(threads=4, pre_allocate=False)
+        st.results.share()            # generates shareable result image URL
+
+        r = st.results.dict()
+
+        download_mbps = round(r["download"] / 1_000_000, 2)
+        upload_mbps   = round(r["upload"]   / 1_000_000, 2)
+        ping_ms       = round(r["ping"], 2)
+
+        # Jitter = difference between server latency measurements
+        server        = r.get("server", {})
+        jitter_ms     = round(server.get("latency", 0), 2) if server else None
+
+        client        = r.get("client", {})
+        overall       = rate_speed(download_mbps)
+
+        return {
+            # ── Core metrics ──────────────────────────────────
+            "download_mbps":    download_mbps,
+            "upload_mbps":      upload_mbps,
+            "ping_ms":          ping_ms,
+            "jitter_ms":        jitter_ms,
+
+            # ── Ratings ───────────────────────────────────────
+            "download_rating":  rate_speed(download_mbps),
+            "upload_rating":    rate_speed(upload_mbps),
+            "latency_rating":   rate_latency(ping_ms),
+            "overall_rating":   overall,
+
+            # ── Server info ───────────────────────────────────
+            "test_server": {
+                "name":    server.get("name"),
+                "sponsor": server.get("sponsor"),
+                "country": server.get("country"),
+                "host":    server.get("host"),
+                "latency": server.get("latency"),
+                "distance_km": round(server.get("d", 0), 1),
+            },
+
+            # ── Client / ISP info ─────────────────────────────
+            "client": {
+                "ip":       client.get("ip"),
+                "isp":      client.get("isp"),
+                "country":  client.get("country"),
+                "lat":      client.get("lat"),
+                "lon":      client.get("lon"),
+            },
+
+            # ── Human summary ─────────────────────────────────
+            "summary": (
+                f"Your internet is {overall.upper()}. "
+                f"↓ {download_mbps} Mbps  ↑ {upload_mbps} Mbps  "
+                f"Ping: {ping_ms} ms  |  ISP: {client.get('isp', 'Unknown')}"
+            ),
+            "tip":            speed_tip(download_mbps),
+            "share_url":      r.get("share"),
+            "timestamp":      r.get("timestamp"),
+            "error":          None,
+        }
+
+    except Exception as e:
+        traceback.print_exc()
+        return {
+            "download_mbps":  None,
+            "upload_mbps":    None,
+            "ping_ms":        None,
+            "jitter_ms":      None,
+            "overall_rating": "Error",
+            "summary":        "Speed test failed.",
+            "error":          str(e),
+        }
+
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  SYSTEM CONFIG — collector + endpoint
+# ═══════════════════════════════════════════════════════════════════
+
+def run_system_config() -> dict:
+    return {
+        "generated_at":   datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "os":             get_os_info(),
+        "cpu":            get_cpu_info(),
+        "memory":         get_memory_info(),
+        "disk":           get_disk_info(),
+        "network":        get_network_info(),
+        "internet_speed": get_internet_speed(),
+        "battery":        get_battery_info(),
+        "temperature":    get_temperature_info(),
+    }
+
+
+@app.get("/system/config", tags=["System"])
+def system_config():
+    """
+    Full system report: OS, CPU, Memory, Disk, Network,
+    Internet Speed (Excellent/Good/Average/Poor), Battery, Temperature.
+    """
+    try:
+        parsed = run_system_config()
+        return {"document_name": "system_config", "extracted_data": parsed}
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 
 
-# from fastapi import FastAPI, HTTPException
-# import requests, uuid, os, traceback
-# import time
-# import time, os, traceback
-# from app.schemas import OcrRequest
-# from app.ocr_engine import extract_text
-# from app.cheque_parser import parse_cheque
-# from app.passbook_parser import parse_passbook
-# from app.barcode_reader import BarcodeReader
-# from PIL import Image
-# from app.pdf_utils import pdf_to_images
-# from app.pdf_utils import download_file
-# from app.samsung_invoice import parse_samsung_invoice
-# from app.paddle_ocr_engine import extract_text_paddle
-# from app.schemas import OcrRequest
-# from app.payment_proof_parser import parse_payment_proof
-# from app.image_preprocess import preprocess_image
-# from app.pdf_utils import download_file, pdf_to_images
-# from app.document_classifier import detect_document_type
-# from app.bank_id_parser import parse_bank_id
-# from app.hybrid_imei_reader import HybridImeiReader
-# from app.oppo_invoice import parse_oppo_invoice
-# from app.purchase_device_reader import PurchaseDeviceReader
-# from app.utils import download_file
-# from app.models import OcrRequest
-# from app.kyc_parser import parse_kyc
-# from app.pdf_utils import extract_pdf_text_lines
-# from app.vivo_invoice import parse_invoice_dynamic
-# from fastapi import UploadFile, File
-# from fastapi import FastAPI, HTTPException, UploadFile, File
-# from typing import List
-# import os, uuid, traceback, shutil, requests, time
-# from PIL import Image
-# import shutil
-# # from app.whisper_service import whisper_model
-# from app.excel_image_mapper import process_excel_smart
-# from app.reliancepdf import extract_po
-# reader = HybridImeiReader()
-
-# app = FastAPI()
-
-# barcode_reader = BarcodeReader()
-# TEMP_DIR = "temp"
-# os.makedirs(TEMP_DIR, exist_ok=True)
-# def download_file(url: str) -> str:
-#     url = str(url).strip().rstrip("/")
-
-#     headers = {
-#         "User-Agent": "Mozilla/5.0",
-#         "Accept": "*/*"
-#     }
-
-#     r = requests.get(url, headers=headers, timeout=30, allow_redirects=True)
-
-#     if r.status_code != 200:
-#       #  print("Download failed:", r.status_code)
-#         raise HTTPException(400, f"Failed to download file: {r.status_code}")
-
-#     content_type = r.headers.get("Content-Type", "").lower()
-
-#     if "pdf" in content_type:
-#         ext = "pdf"
-#     elif "png" in content_type:
-#         ext = "png"
-#     elif "jpeg" in content_type or "jpg" in content_type:
-#         ext = "jpg"
-#     else:
-#         ext = url.split("?")[0].split(".")[-1].lower()
-#         if ext not in ["jpg", "jpeg", "png", "pdf"]:
-#             ext = "jpg"
-
-#     filename = os.path.join(TEMP_DIR, f"temp_{uuid.uuid4().hex}.{ext}")
-#     with open(filename, "wb") as f:
-#         f.write(r.content)
-
-#     return filename
-
-# def run_ocr(filename: str) -> list[str]:
-#     """
-#     Smart OCR:
-#     1. Try pdfplumber (FAST)
-#     2. If no text → fallback to PaddleOCR
-#     """
-
-#     # =========================
-#     # 📄 PDF CASE
-#     # =========================
-#     if filename.lower().endswith(".pdf"):
-#         try:
-#             import pdfplumber
-
-#             lines = []
-
-#             with pdfplumber.open(filename) as pdf:
-#                 for page in pdf.pages[:1]:  # only first page (fast)
-#                     text = page.extract_text()
-
-#                     if text:
-#                         for line in text.split("\n"):
-#                             if line.strip():
-#                                 lines.append(line.strip())
-
-#             # ✅ If pdf text found → return directly
-#             if lines:
-#                 return lines
-
-#             print("⚠️ No text in PDF → fallback to OCR")
-
-#         except Exception as e:
-#             print("⚠️ pdfplumber failed:", str(e))
-
-#         # =========================
-#         # 🔄 FALLBACK → OCR
-#         # =========================
-#         import fitz
-
-#         doc  = fitz.open(filename)
-#         page = doc[0]
-#         mat  = fitz.Matrix(2.0, 2.0)
-#         pix  = page.get_pixmap(matrix=mat)
-#         doc.close()
-
-#         tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
-#         tmp.close()
-#         pix.save(tmp.name)
-
-#         try:
-#             result = _ocr_engine.ocr(tmp.name)
-#         finally:
-#             os.remove(tmp.name)
-
-#         return _parse_paddle_result(result)
-
-#     # =========================
-#     # 🖼 IMAGE CASE
-#     # =========================
-#     result = _ocr_engine.ocr(filename)
-#     return _parse_paddle_result(result)
-# def is_passbook_complete(data: dict) -> bool:
-#     required = ["account_number", "ifsc", "account_holder_name"]
-#     return all(data.get(k) for k in required)
-# # def run_passbook_ocr_fast(filename: str):
-# #     if filename.lower().endswith(".pdf"):
-# #         pages = pdf_to_images(filename)
-
-# #         # Only take first page (header is always here)
-# #         first_page = next(pages)
-
-# #         lines = extract_text(first_page)
-
-# #         return parse_passbook(lines)
-
-# #     else:
-# #         lines = extract_text(filename)
-# #         return parse_passbook(lines)
-# def run_passbook_ocr_fast(filename: str):
-
-#     # ==============================
-#     # PDF
-#     # ==============================
-#     if filename.lower().endswith(".pdf"):
-
-#         # 1️⃣ Try pdfplumber
-#         pdf_lines = extract_pdf_text_lines(filename)
-
-#         if pdf_lines:
-#             # normalize
-#             if pdf_lines and isinstance(pdf_lines[0], str):
-#                 pdf_lines = [{"text": line} for line in pdf_lines if line.strip()]
-#             return parse_passbook(ocr_lines=pdf_lines)
-
-#         # 2️⃣ Fallback to OCR
-#         print("⚠️ pdfplumber empty → using OCR")
-#         pages = pdf_to_images(filename, max_pages=1)
-#         lines = extract_text(pages[0], force_deskew=False)
-
-#     # ==============================
-#     # IMAGE
-#     # ==============================
-#     else:
-#         lines = extract_text(filename, force_deskew=False)
-
-#     # ── Normalize whatever extract_text() returned ──
-#     if isinstance(lines, str):
-#         lines = [{"text": l.strip()} for l in lines.splitlines() if l.strip()]
-#     elif isinstance(lines, list) and lines and isinstance(lines[0], str):
-#         lines = [{"text": l} for l in lines if l.strip()]
-
-#     return parse_passbook(ocr_lines=lines)
-# def normalize_ocr_lines(ocr_result):
-#     """
-#     Normalize OCR output to list[str]
-#     Supports PaddleOCR (list[dict]) and Tesseract (list[str])
-#     """
-#     if not ocr_result:
-#         return []
-
-#     first = ocr_result[0]
-
-#     # PaddleOCR output → list[dict]
-#     if isinstance(first, dict):
-#         return [
-#             item.get("text", "").strip()
-#             for item in ocr_result
-#             if isinstance(item, dict) and item.get("text")
-#         ]
-
-#     # Already list[str]
-#     if isinstance(first, str):
-#         return [line.strip() for line in ocr_result if line.strip()]
-
-#     return []
-
-# # ----------------------------
-# # CHEQUE OCR
-# # ----------------------------
-# @app.post("/ocr/cheque", tags=["Bank"])
-# def cheque_ocr(payload: OcrRequest):
-#     filename = None
-#     try:
-#         filename = download_file(payload.fileUrl)
-
-#         lines = run_ocr(filename)
-
-#         # Normalize: run_ocr returns list[str], parser expects list[dict]
-#         if lines and isinstance(lines[0], str):
-#             lines = [{"text": line} for line in lines if line.strip()]
-
-#         parsed = parse_cheque(lines)
-
-#         return {
-#             "documentname": "cheque",
-#             "extracted_data": parsed
-#         }
-
-#     except Exception as e:
-#         traceback.print_exc()
-#         raise HTTPException(500, str(e))
-
-#     finally:
-#         if filename and os.path.exists(filename):
-#             os.remove(filename)
-# # ----------------------------
-# # PASSBOOK OCR
-# # ----------------------------
-# @app.post("/ocr/passbook",tags=["Bank"])
-# def passbook_ocr(payload: OcrRequest):
-#     filename = None
-
-#     try:
-#         filename = download_file(payload.fileUrl)
-
-#         parsed = run_passbook_ocr_fast(filename)
-
-#         return {
-         
-#             "documentname": "passbook",
-#             "extracted_data": parsed
-#         }
-
-#     except Exception as e:
-#         traceback.print_exc()
-#         raise HTTPException(500, str(e))
-
-#     finally:
-#         if filename and os.path.exists(filename):
-#             os.remove(filename)
-
-
-
-# # ----------------------------
-# # BARCODE
-# # ----------------------------
-# @app.post("/barcode/read",tags=["QR"])
-# def barcode_reader_api(payload: OcrRequest):
-
-#     documentname = getattr(payload, "documentname", None)
-
-#     if documentname and documentname != "barcode":
-#         raise HTTPException(
-#             status_code=400,
-#             detail="This endpoint only supports documentname = 'barcode'"
-#         )
-
-#     try:
-#         filename = download_file(payload.fileUrl)
-
-#         final_imei = set()
-#         final_sn = set()
-
-#         if filename.lower().endswith(".pdf"):
-#             image_paths = pdf_to_images(filename)
-
-#             for img in image_paths:
-#                 result = barcode_reader.read(img)
-#                 final_imei.update(result["imei"])
-#                 final_sn.update(result["serial_number"])
-
-#         else:
-#             result = barcode_reader.read(filename)
-#             final_imei.update(result["imei"])
-#             final_sn.update(result["serial_number"])
-
-#         return {
-#             "imei": list(final_imei),
-#             "serial_number": list(final_sn)
-#         }
-
-#     except Exception as e:
-#         raise HTTPException(status_code=500, detail=str(e))
-
-# # ----------------------------
-# # PAYMENT PROOF OCR 
-# # ----------------------------
-# @app.post("/ocr/payment-proof", tags=["Payment Screen shots"])
-# def payment_proof_ocr(payload: OcrRequest):
-#     filename = None
-#     try:
-#         filename = download_file(payload.fileUrl)
-
-#         ocr_lines = extract_text(filename)
-
-#         # ROOT FIX: extract_text() is returning a plain string
-#         # Convert it to the list-of-dicts format the parser expects
-#         if isinstance(ocr_lines, str):
-#             ocr_lines = [{"text": line.strip()} for line in ocr_lines.splitlines() if line.strip()]
-#         elif isinstance(ocr_lines, list):
-#             if ocr_lines and isinstance(ocr_lines[0], str):
-#                 ocr_lines = [{"text": line} for line in ocr_lines if line.strip()]
 
-#         parsed = parse_payment_proof(ocr_lines)
 
-#         return {
-#             "documentname": "payment_proof",
-#             "extracted_data": parsed
-#         }
 
-#     except Exception as e:
-#         traceback.print_exc()
-#         raise HTTPException(500, "Payment proof OCR failed")
-
-#     finally:
-#         if filename and os.path.exists(filename):
-#             os.remove(filename)
- 
-# # ----------------------------
-# # BANK ID OCR   
-
-# @app.post("/ocr/bank-id",tags=["Bank"])
-# def bank_id_ocr(payload: OcrRequest):
-#     filename = None
-#     try:
-#         filename = download_file(payload.fileUrl)
-#         start = time.time()
-
-#         raw_ocr = extract_text(filename)
-#         ocr_lines = normalize_ocr_lines(raw_ocr)
-
-#       #  print("OCR lines:", len(ocr_lines))
-
-#         document_type = detect_document_type(" ".join(ocr_lines))
-#         parsed = parse_bank_id(ocr_lines)
-
-#       #  print("⏱ BANK ID OCR Time:", round(time.time() - start, 2), "seconds")
-
-#         return {
-#             "documentname": "bank_id",
-#             "document_type": document_type,
-#             "extracted_data": parsed,
-#         }
-
-#     except Exception:
-#         traceback.print_exc()
-#         raise HTTPException(status_code=500, detail="Bank ID OCR failed")
-
-#     finally:
-#         if filename and os.path.exists(filename):
-#             os.remove(filename)
-
-# # ----------------------------
-# # IMEI READER   
-
-# @app.post("/ocr/imei",tags=["imei"])
-# def read_imei(payload: OcrRequest):
-
-#     filename = None
-
-#     try:
-#         filename = download_file(payload.fileUrl)
-
- 
-
-#         result = reader.read(filename)
-
-     
-
-#         return {
-#             "documentname": "imei",
-#             "extracted_data": result
-#         }
-
-#     except Exception:
-#         traceback.print_exc()
-#         raise HTTPException(status_code=500, detail="IMEI extraction failed")
-
-#     finally:
-#         if filename and os.path.exists(filename):
-#             os.remove(filename)
-#             from fastapi import HTTPException
-
-
-# reader = PurchaseDeviceReader()
-
-# # ----------------------------
-# # PURCHASE DEVICE READER   
-# # ----------------------------
-
-# @app.post("/ocr/purchase-device",tags=["mobile-box"])
-# def read_purchase_device(payload: OcrRequest):
-
-#     filename = None
-
-#     try:
-#         filename = download_file(payload.fileUrl)
-
-
-
-#         result = reader.read(filename)
-
-      
-
-#         return {
-#             "documentname": "purchase_device",
-#             "extracted_data": result
-#         }
-
-#     except Exception:
-#         traceback.print_exc()
-#         raise HTTPException(
-#             status_code=500,
-#             detail="Purchase device extraction failed"
-#         )
-
-#     finally:
-#         if filename and os.path.exists(filename):
-#             os.remove(filename)
-
-# # ----------------------------
-# # OPPO INVOICE PARSER
-
-
-
-# @app.post("/invoice/oppo",tags=["invoice"])
-# def read_oppo_invoice(payload: OcrRequest):
-#     filename = None
-
-#     try:
-#         filename = download_file(payload.fileUrl)
-
-#         # ✅ OCR now always returns string
-#         text = extract_text(filename)
-
-#         if not text or not text.strip():
-#             raise ValueError("OCR returned empty text")
-
-#         # ✅ Parse
-#         data = parse_oppo_invoice(text)
-
-#         return {
-#             "documentname": "oppo_invoice",
-#             "extracted_data": data
-#         }
-
-#     except Exception as e:
-#         import traceback
-#         traceback.print_exc()
-#         raise HTTPException(
-#             status_code=500,
-#             detail=f"OPPO invoice parsing failed: {str(e)}"
-#         )
-
-#     finally:
-#         if filename and os.path.exists(filename):
-#             os.remove(filename)
-#       # ----------------------------
-# # SAMSUNG INVOICE PARSER      
-
-
-
-# @app.post("/ocr/samsung-invoice", tags=["invoice"])
-# def read_samsung_invoice(payload: OcrRequest):
-#     """
-#     Samsung GSPN Tax Invoice extractor.
-#     Uses PyMuPDF (fitz) for fast, layout-accurate text extraction.
-#     Falls back to PaddleOCR for image files.
-#     """
-#     filename = None
-#     try:
-#         filename = download_file(payload.fileUrl)
-#         ext = os.path.splitext(filename)[1].lower()
-
-#         if ext == ".pdf":
-#             # ── PyMuPDF — 10x faster than pdfplumber, correct line merging ──
-#             import fitz
-#             lines = []
-#             doc = fitz.open(filename)
-#             for page in doc:
-#                 # flags=1 preserves whitespace / column layout
-#                 text = page.get_text("text", flags=1)
-#                 for line in text.splitlines():
-#                     s = line.strip()
-#                     if s:
-#                         lines.append(s)
-#             doc.close()
-
-#         else:
-#             # ── Image (JPG / PNG / WEBP) → PaddleOCR ──
-#             pil_img = Image.open(filename).convert("RGB")
-#             lines   = extract_text_paddle(pil_img)
-
-#         from app.samsung_invoice import parse_samsung_invoice
-#         result = parse_samsung_invoice(lines)
-#         return {"documentname": "samsung_invoice", "extracted_data": result}
-
-#     except Exception:
-#         import traceback
-#         traceback.print_exc()
-#         raise HTTPException(status_code=500, detail="Samsung invoice extraction failed")
-
-#     finally:
-#         if filename and os.path.exists(filename):
-#             os.remove(filename)
-
-# #----------------------KYC
-# @app.post("/ocr/kyc")
-# def read_kyc(payload: OcrRequest):
-
-#     filename = None
-
-#     try:
-#         filename = download_file(payload.fileUrl)
-
-#         img = Image.open(filename).convert("RGB")
-
-#         raw_ocr = extract_text_paddle(img)
-#         ocr_lines = normalize_ocr_lines(raw_ocr)
-
-#         result = parse_kyc(ocr_lines)
-
-#         return result
-
-#     except Exception:
-#         traceback.print_exc()
-#         raise HTTPException(500, "KYC extraction failed")
-
-#     finally:
-#         if filename and os.path.exists(filename):
-#             os.remove(filename)
-#    # ----------------------------
-# # VIVO INVOICE PARSER
-
-# @app.post("/invoice/vivo",tags=["invoice"])
-# def read_vivo_invoice(payload: OcrRequest):
-#     filename = None
-
-#     try:
-#         # 1️⃣ Download
-#         filename = download_file(payload.fileUrl)
-
-#         # 2️⃣ Parse
-#         data = parse_invoice_dynamic(filename)
-
-#         return {
-#             "document": "vivo_invoice",
-#             "status": "success",
-#             "data": data
-#         }
-
-#     except Exception as e:
-#         traceback.print_exc()
-
-#         return {
-#             "document": "vivo_invoice",
-#             "status": "failed",
-#             "error": str(e)
-#         }
-
-#     finally:
-#         if filename and os.path.exists(filename):
-#             os.remove(filename)
-
-# @app.post("/audio/translate",tags=["Audio-text"])
-# def read_audio(
-#     file: UploadFile = File(...),
-#     lang: str = None
-# ):
-#     temp_path = None
-
-#     try:
-#         temp_path = f"temp_{uuid.uuid4()}.wav"
-
-#         with open(temp_path, "wb") as buffer:
-#             shutil.copyfileobj(file.file, buffer)
-
-#         # 🔥 Task 1: Transcribe in original language (Telugu)
-#         segs_original, info = whisper_model.transcribe(
-#             temp_path,
-#             language=lang if lang else None,
-#             task="transcribe",        # 🔥 keeps original script
-#             beam_size=1,
-#             vad_filter=True,
-#             without_timestamps=True,
-#             condition_on_previous_text=False,
-#         )
-#         original_text = " ".join([s.text for s in segs_original]).strip()
-
-#         # 🔥 Task 2: Translate to English
-#         segs_english, _ = whisper_model.transcribe(
-#             temp_path,
-#             language=info.language,   # 🔥 use detected language for accuracy
-#             task="translate",
-#             beam_size=1,
-#             vad_filter=True,
-#             without_timestamps=True,
-#             condition_on_previous_text=False,
-#         )
-#         english_text = " ".join([s.text for s in segs_english]).strip()
-
-#         return {
-#             "document": "audio_translate",
-#             "status": "success",
-#             "data": {
-#                 "detected_language": info.language,   # "te" = Telugu
-#                 "original_text": original_text,       # తెలుగు లో టెక్స్ట్
-#                 "english_text": english_text          # English translation
-#             }
-#         }
-
-#     except Exception as e:
-#         traceback.print_exc()
-#         return {
-#             "document": "audio_translate",
-#             "status": "failed",
-#             "error": str(e)
-#         }
-
-#     finally:
-#         if temp_path and os.path.exists(temp_path):
-#             os.remove(temp_path)
-
-# @app.post("/ocr/excel-only", tags=["Reliance"])
-# def excel_only(excel_file: UploadFile = File(...)):
-
-#     import shutil
-
-#     path = f"temp_{excel_file.filename}"
-
-#     with open(path, "wb") as f:
-#         shutil.copyfileobj(excel_file.file, f)
-
-#     result = process_excel_smart(path)
-
-#     return {
-#         "status": "success",
-#         "data": result
-#     }
-# @app.post("/ocr/purchase-order", tags=["Reliance"])
-# def purchase_order(pdf_file: UploadFile = File(...)):
-   
-
-#     if not pdf_file.filename.lower().endswith(".pdf"):
-#         raise HTTPException(
-#             status_code=400,
-#             detail="Invalid file type. Please upload a .pdf file."
-#         )
-
-#     path = f"temp_{pdf_file.filename}"
-
-#     try:
-#         with open(path, "wb") as f:
-#             shutil.copyfileobj(pdf_file.file, f)
-
-#         result = extract_po(path)
-
-#         return {
-#             "status": "success",
-#             "data": result
-#         }
-
-#     except Exception as e:
-#         raise HTTPException(status_code=500, detail=f"Extraction failed: {str(e)}")
-
-#     finally:
-#         if os.path.exists(path):
-#             os.remove(path)
