@@ -247,7 +247,8 @@ class PurchaseDeviceReader:
             color = m.group(1).strip()
             for stop in ["IMEI", "RAM", "ROM", "MODEL", "SN", "IS",
                          "MADE", "HEAD", "BODY", "INDIA", "CHECKER", "DATE",
-                         "AVAILABLE", "SAR", "EPR", "FOR", "THE"]:
+                         "AVAILABLE", "SAR", "EPR", "FOR", "THE",
+                          "WWW", "R-", "BATTERY"]:
                 if stop in color:
                     color = color.split(stop)[0].strip()
             return color or None
