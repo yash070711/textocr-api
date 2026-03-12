@@ -1743,6 +1743,152 @@ def system_config():
 
 
 
+# ─────────────────────────────────────────────
+#  NEW ENDPOINT — APPLE INVOICE (APPENDED)
+# ─────────────────────────────────────────────
+import fitz  # PyMuPDF
+from PIL import Image
 
+def extract_text_from_apple_pdf(pdf_path):
+    """
+    Custom PDF reader for Apple Invoices (as requested).
+    Converts PDF pages to images and runs PaddleOCR.
+    """
+    from app.paddle_ocr_engine import extract_text_paddle
+    lines = []
+    try:
+        doc = fitz.open(pdf_path)
+        for page in doc:
+            # Render page to image (high DPI = better OCR)
+            pix = page.get_pixmap(dpi=300)
+            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            
+            # OCR
+            ocr_data = extract_text_paddle(img)
+            
+            # Extract Text cleanly
+            if isinstance(ocr_data, list):
+                for x in ocr_data:
+                    if isinstance(x, dict) and x.get("text"):
+                        lines.append(x["text"].strip())
+                    elif isinstance(x, str):
+                        lines.append(x.strip())
+            elif isinstance(ocr_data, str):
+                lines.extend([l.strip() for l in ocr_data.split('\n') if l.strip()])
+                
+        doc.close()
+    except Exception as e:
+        print("Apple PDF OCR Error:", e)
+        
+    return lines
 
+@app.post("/invoice/apple", tags=["invoice"])
+def read_apple_invoice(payload: OcrRequest):
+    filename = None
+    try:
+        filename = download_file(payload.fileUrl)
+        
+        # 1. Use the custom Fitz PDF reader if it's a PDF
+        if filename.lower().endswith(".pdf"):
+            lines = extract_text_from_apple_pdf(filename)
+        else:
+            # Fallback to the default run_ocr for images
+            lines = run_ocr(filename)
+            
+        if not lines:
+            raise ValueError("OCR returned empty text")
+            
+        # 2. Parse the extracted lines using the new logic
+        from app.apple import parse_apple_invoice
+        data = parse_apple_invoice(lines)
+        
+        return {
+            "documentname": "apple_invoice", 
+            "status": "success", 
+            "extracted_data": data
+        }
+        
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500, 
+            detail=f"Apple invoice parsing failed: {str(e)}"
+        )
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
 
+# ─────────────────────────────────────────────
+#  NEW ENDPOINT — APPLE INVOICE (APPENDED)
+# ─────────────────────────────────────────────
+import fitz  # PyMuPDF
+from PIL import Image
+
+def extract_text_from_apple_pdf(pdf_path):
+    """
+    Custom PDF reader for Apple Invoices (as requested).
+    Converts PDF pages to images and runs PaddleOCR.
+    """
+    from app.paddle_ocr_engine import extract_text_paddle
+    lines = []
+    try:
+        doc = fitz.open(pdf_path)
+        for page in doc:
+            # Render page to image (high DPI = better OCR)
+            pix = page.get_pixmap(dpi=300)
+            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            
+            # OCR
+            ocr_data = extract_text_paddle(img)
+            
+            # Extract Text cleanly
+            if isinstance(ocr_data, list):
+                for x in ocr_data:
+                    if isinstance(x, dict) and x.get("text"):
+                        lines.append(x["text"].strip())
+                    elif isinstance(x, str):
+                        lines.append(x.strip())
+            elif isinstance(ocr_data, str):
+                lines.extend([l.strip() for l in ocr_data.split('\n') if l.strip()])
+                
+        doc.close()
+    except Exception as e:
+        print("Apple PDF OCR Error:", e)
+        
+    return lines
+
+@app.post("/invoice/apple", tags=["invoice"])
+def read_apple_invoice(payload: OcrRequest):
+    filename = None
+    try:
+        filename = download_file(payload.fileUrl)
+        
+        # 1. Use the custom Fitz PDF reader if it's a PDF
+        if filename.lower().endswith(".pdf"):
+            lines = extract_text_from_apple_pdf(filename)
+        else:
+            # Fallback to the default run_ocr for images
+            lines = run_ocr(filename)
+            
+        if not lines:
+            raise ValueError("OCR returned empty text")
+            
+        # 2. Parse the extracted lines using the new logic
+        from app.apple import parse_apple_invoice
+        data = parse_apple_invoice(lines)
+        
+        return {
+            "documentname": "apple_invoice", 
+            "status": "success", 
+            "extracted_data": data
+        }
+        
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500, 
+            detail=f"Apple invoice parsing failed: {str(e)}"
+        )
+    finally:
+        if filename and os.path.exists(filename):
+            os.remove(filename)
