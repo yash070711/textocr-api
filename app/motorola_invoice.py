@@ -66,6 +66,7 @@ class MotorolaInvoiceReader:
     # =========================================================
     # NORMALIZATION
     # =========================================================
+
     def _normalize_text(self, text):
         fixes = {
             "INVIOCE":             "INVOICE",
@@ -89,17 +90,15 @@ class MotorolaInvoiceReader:
     # =========================================================
     # INVOICE HEADER
     # =========================================================
+
     def _get_invoice_number(self, text):
-        # Standard Motorola prefix: IVIN...
         m = re.search(r"\b(IVIN[A-Z0-9]{10,20})\b", text)
         if m:
             return m.group(1)
-        # Non-standard format e.g. GIHPL/25-26/076
         m = re.search(r"INVOICE\s+NO[.\s:]*([A-Z0-9][A-Z0-9/\-]{4,25})", text)
         return m.group(1).strip() if m else None
 
     def _get_so_number(self, text):
-        # Handles both SDIN and SOIN (OCR variant)
         m = re.search(r"\b(S[DO]IN[A-Z0-9]{10,20})\b", text)
         if m:
             return m.group(1)
@@ -111,8 +110,10 @@ class MotorolaInvoiceReader:
         return m.group(1) if m else None
 
     def _get_so_finish_date(self, text):
-        # Some invoices: "SO FINISH DATE SOIN... 2026-01-28" (SO number between label and date)
-        m = re.search(r"SO\s*(?:FINISH|SUBMISSION)\s*DATE\s+(?:[A-Z0-9]+\s+)?(\d{4}[-/]\d{2}[-/]\d{2})", text)
+        m = re.search(
+            r"SO\s*(?:FINISH|SUBMISSION)\s*DATE\s+(?:[A-Z0-9]+\s+)?(\d{4}[-/]\d{2}[-/]\d{2})",
+            text
+        )
         return m.group(1) if m else None
 
     def _get_invoice_type(self, text):
@@ -122,27 +123,31 @@ class MotorolaInvoiceReader:
     # =========================================================
     # SERVICE CENTER
     # =========================================================
+
     def _get_service_center_name(self, text):
-        # Stop at CUSTOMER NAME/DETAIL or ADDRESS — but capture full name including LIMITED/LTD
         m = re.search(
             r"SERVICE\s+CENTER\s+NAME[:\s]*(.+?)\s*(?=CUSTOMER\s+(?:NAME|DETAIL)|(?<!\w)ADDRESS\s*:)",
             text
         )
         if m:
             val = m.group(1).strip()
-            # Normalise common truncations
             val = re.sub(r"\bPRIVATE\s*$", "Private Limited", val, flags=re.IGNORECASE)
             return val.title() or None
         return None
 
     def _get_service_center_address(self, text):
-        # SC address: after first ADDRESS: up to TELEPHONE
+        # Strictly isolate SC address: from first ADDRESS: up to TELEPHONE (SC telephone)
+        # Must NOT cross into customer column (stop at C/O or CUSTOMER NAME)
         m = re.search(
-            r"SERVICE\s+CENTER\s+NAME:.+?ADDRESS[:\s]*(.+?)(?=TELEPHONE)",
+            r"SERVICE\s+CENTER\s+(?:NAME|DETAIL):.+?ADDRESS[:\s]*(.+?)"
+            r"(?=TELEPHONE|C/O\s+[A-Z]|CUSTOMER\s+(?:NAME|DETAIL))",
             text, re.DOTALL
         )
         if m:
-            return re.sub(r"\s+", " ", m.group(1)).strip()[:300]
+            val = re.sub(r"\s+", " ", m.group(1)).strip()
+            # Strip any stray IMEI or customer-side noise that bled in
+            val = re.sub(r"\bIMEI\s*:[-\s]*\d{15}\b.*", "", val).strip()
+            return val[:300] or None
         return None
 
     def _sc_section(self, text):
@@ -166,7 +171,6 @@ class MotorolaInvoiceReader:
         m = re.search(r"TELEPHONE[:\s]*(\d{10})", sc)
         if m:
             return m.group(1)
-        # Fallback: first TELEPHONE in full text
         m = re.search(r"TELEPHONE[:\s]*(\d{10})", text)
         return m.group(1) if m else None
 
@@ -175,26 +179,35 @@ class MotorolaInvoiceReader:
         emails = re.findall(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", sc)
         if emails:
             return emails[0].lower()
-        # Fallback: first email in full text
         emails = re.findall(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", text)
         return emails[0].lower() if emails else None
 
     def _get_service_center_gstin(self, text):
-        # "GSTIN: 20HOIPM88 24R1Z6" — OCR splits across two tokens
-        m = re.search(r"GSTIN[:\s]+([A-Z0-9]{15})\b", text)
+        # Direct 15-char match
+        m = re.search(r"GSTIN[:/\s]+([A-Z0-9]{15})\b", text)
         if m:
             return m.group(1)
-        # Concatenate two OCR fragments
-        m = re.search(r"GSTIN[:\s]+([A-Z0-9]{5,10})\s+([A-Z0-9]{4,10})", text)
+
+        # Two-token split: "10AGXPM9 481G2ZV" → 8+7 = 15
+        m = re.search(r"GSTIN[:/\s]+([A-Z0-9]{6,10})\s+([A-Z0-9]{4,10})", text)
         if m:
             combined = m.group(1) + m.group(2)
             if len(combined) == 15:
                 return combined
+
+        # Three-token split: "10AGXPM9 48 1G2ZV"
+        m = re.search(r"GSTIN[:/\s]+([A-Z0-9]{6,10})\s+(\d{2})\s+([A-Z0-9]{4,8})", text)
+        if m:
+            combined = m.group(1) + m.group(2) + m.group(3)
+            if len(combined) == 15:
+                return combined
+
         return None
 
     # =========================================================
     # CUSTOMER DETAIL
     # =========================================================
+
     def _get_customer_name(self, text):
         m = re.search(
             r"CUSTOMER\s+NAME[:\s]*(?:M/S\s+)?(.+?)\s+(?=C/O|ADDRESS\s*:|TELEPHONE|EMAIL|(?:CUSTOMER\s+)?GST\s+(?:NUMBER|NO))",
@@ -202,7 +215,6 @@ class MotorolaInvoiceReader:
         )
         if m:
             val = m.group(1).strip()
-            # Strip trailing OCR digit noise e.g. "LIMITED-PMN 4"
             val = re.sub(r'\s+\d+\s*$', '', val).strip()
             val = re.sub(r"\bPVT\.?\s+L$", "Pvt. Ltd.", val, flags=re.IGNORECASE)
             val = re.sub(r"\bPVT\.?\s+LTD?\.?$", "Pvt. Ltd.", val, flags=re.IGNORECASE)
@@ -210,7 +222,6 @@ class MotorolaInvoiceReader:
         return None
 
     def _get_customer_address(self, text):
-        # Customer address: after C/O block → ADDRESS → up to TELEPHONE/EMAIL/GST
         m = re.search(
             r"C/O\s+[A-Z ]+\s+ADDRESS[:\s]*(.+?)(?=TELEPHONE|EMAIL|CUSTOMER\s+GST|PRODUCT)",
             text, re.DOTALL
@@ -224,10 +235,17 @@ class MotorolaInvoiceReader:
         m = re.search(r"TELEPHONE[:\s]*(\d{10})", cust)
         if m:
             return m.group(1)
-        # Fallback: second TELEPHONE in full text
-        tels = re.findall(r"TELEPHONE[:\s]*([\d/\s]{10,25})", text)
-        if len(tels) >= 2:
-            return tels[1].strip().split("/")[0].strip().replace(" ", "")
+
+        # Fallback: all TELEPHONE entries in doc — customer is always the second
+        all_phones = re.findall(r"TELEPHONE[:\s]*([\d]{10})", text)
+        if len(all_phones) >= 2:
+            return all_phones[1]
+
+        # Handle slash-separated multi-number: "6204534566 / 6206023033"
+        all_slash = re.findall(r"TELEPHONE[:\s]*([\d]{10})\s*/\s*[\d]{10}", text)
+        if all_slash:
+            return all_slash[0]
+
         return None
 
     def _get_customer_email(self, text):
@@ -235,18 +253,19 @@ class MotorolaInvoiceReader:
         emails = re.findall(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", cust)
         if emails:
             return emails[0].lower()
-        # Fallback: second email in full text
-        emails = re.findall(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", text)
-        return emails[1].lower() if len(emails) >= 2 else None
+
+        # Fallback: second email in full document = customer email
+        all_emails = re.findall(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", text)
+        return all_emails[1].lower() if len(all_emails) >= 2 else None
 
     def _get_customer_gst(self, text):
-        # Handles both "CUSTOMER GST NUMBER:" and "GST NUMBER:" labels
         m = re.search(r"(?:CUSTOMER\s+)?GST\s+NUMBER[:\s]*([A-Z0-9]{15})", text)
         return m.group(1) if m else None
 
     # =========================================================
     # PRODUCT & ORDER DETAIL
     # =========================================================
+
     def _get_model_number(self, text):
         m = re.search(r"\b(XT\d{4,5}-?\d?)\b", text)
         if m:
@@ -255,12 +274,12 @@ class MotorolaInvoiceReader:
         return m.group(1).strip() if m else None
 
     def _get_market_name(self, text):
-        # "MARKET NAME" label — on this invoice the value cell is blank (IMEI is next column)
-        # Return None if the next word is IMEI (column bleed)
-        m = re.search(r"MARKET\s+NAME[:\s]*([A-Z][A-Z0-9\s\-]+?)(?=\s+(?:IMEI|SERVICE\s+NOTE|SN|REPAIR))", text)
+        m = re.search(
+            r"MARKET\s+NAME[:\s]*([A-Z][A-Z0-9\s\-]+?)(?=\s+(?:IMEI|SERVICE\s+NOTE|SN|REPAIR))",
+            text
+        )
         if m:
             val = m.group(1).strip()
-            # If captured value IS "IMEI" — it's a column header bleed, not a real name
             if val.upper() in {"IMEI", "IMEI1", "IMEI2"}:
                 return None
             return val.title() if len(val) > 1 else None
@@ -270,7 +289,8 @@ class MotorolaInvoiceReader:
         m = re.search(r"IMEI\s*1[:\s]*(\d{15})", text)
         if m and self._valid_imei(m.group(1)):
             return m.group(1)
-        return self._get_imei(text)[0] if self._get_imei(text) else None
+        all_imeis = self._get_imei(text)
+        return all_imeis[0] if all_imeis else None
 
     def _get_imei2(self, text):
         m = re.search(r"IMEI\s*2[:\s]*(\d{15})", text)
@@ -296,7 +316,6 @@ class MotorolaInvoiceReader:
         m = re.search(r"SERVICE\s+NOTE[:\s]*(.+?)(?=REPAIR\s+TYPE)", text, re.DOTALL)
         if m:
             raw = re.sub(r"\s+", " ", m.group(1)).strip()
-            # Strip embedded IMEI2 / SN noise from OCR column bleed
             raw = re.sub(r"IMEI\s*2[:\s]*\d{15}", "", raw)
             raw = re.sub(r"\bSN\s+[A-Z0-9\[\]]{6,20}", "", raw)
             return re.sub(r"\s{2,}", " ", raw).strip()[:200] or None
@@ -311,36 +330,31 @@ class MotorolaInvoiceReader:
     }
 
     def _get_repair_type(self, text):
-        # Handle both "REPAIR TYPE:" and "REPAIR TYPE." (OCR reads colon as period)
         m = re.search(r"REPAIR\s+TYPE[.:\s]*([A-Z][A-Z ]+)", text)
         if m:
             val = m.group(1).strip()
-            # Hard stops first
             for stop in ["SERVICE FEE", "PARTS FEE", "LABOR", "TOTAL", "TERMS", "FEE DETAIL"]:
                 if stop in val:
                     val = val.split(stop)[0].strip()
-            # Whitelist filter: keep only leading tokens that are known repair words
             tokens = val.split()
             clean = []
             for t in tokens:
                 if t.upper() in self._REPAIR_TYPE_WORDS:
                     clean.append(t)
                 else:
-                    break  # first unknown token = OCR noise, stop
+                    break
             val = " ".join(clean).strip() if clean else val.split()[0]
             return val.title() or None
         return None
 
     # =========================================================
     # PARTS FEE
-    # Root cause of TP LCM ASS'Y missing:
-    #   OCR merges table header "TOTAL AMOUNT AMOUNT" into the part name capture.
-    #   Old fix (skip rows containing header words) dropped the whole row.
-    #   New fix: keep the row but strip leading header tokens from the name.
     # =========================================================
+
     _PART_HEADER_WORDS = {
         "PART", "CATEGORY", "QTY", "HSN", "SAC", "CURRENCY",
-        "PRICE", "DISCOUNT", "RATE", "TOTAL", "AMOUNT", "INTEGRATED", "TAX", "%"
+        "PRICE", "DISCOUNT", "RATE", "TOTAL", "AMOUNT", "INTEGRATED", "TAX", "%",
+        "PARTS",
     }
 
     def _clean_part_name(self, name):
@@ -348,18 +362,19 @@ class MotorolaInvoiceReader:
         tokens = name.strip().split()
         while tokens and tokens[0].upper().rstrip("%") in self._PART_HEADER_WORDS:
             tokens.pop(0)
-        return " ".join(tokens).strip()
+        # Strip leading punctuation / dashes left after header removal
+        result = " ".join(tokens).strip().lstrip("-– ").strip()
+        return result
 
     def _fix_total(self, raw_total, price, gst_rate):
         """
         Correct ₹-prefix digit corruption.
         OCR reads ₹ symbol as a stray digit prepended to the amount.
         e.g. ₹6583.96 → OCR reads as '26583.96' (₹ → '2')
-        Heuristic: if raw_total ≠ expected, try stripping the first digit.
         """
         expected = round(price * (1 + gst_rate / 100), 2)
         if abs(raw_total - expected) < 0.10:
-            return raw_total  # already correct
+            return raw_total
         s = str(raw_total)
         if len(s) > 4:
             try:
@@ -368,10 +383,9 @@ class MotorolaInvoiceReader:
                     return stripped
             except ValueError:
                 pass
-        return expected  # compute as fallback
+        return expected
 
     def _get_parts(self, text):
-        # Isolate the parts section only
         m = re.search(r"PARTS\s+FEE[:\s]*(.+?)LABOR\s+FEE", text, re.DOTALL)
         if not m:
             return None
@@ -379,18 +393,18 @@ class MotorolaInvoiceReader:
 
         # Pattern A — standard: NAME QTY HSN INR price disc% gst% gstAmt total
         patA = re.compile(
-            r"([A-Z][A-Z0-9 '\/\-\.]+?)\s+"
+            r"([A-Z\-][A-Z0-9 '\/\-\.]+?)\s+"   # allow leading dash after _clean_part_name
             r"(\d{1,3})\s+"
             r"(\d{6,8})\s+"
             r"(INR|USD)\s+"
             r"(\d{1,6}\.\d{2})\s+"
             r"(\d{1,3}\.\d{2})%\s+"
             r"(\d{1,2}\.\d{2})\s+"
-            r"(\d{1,6}\.\d{2})\s+"
-            r"[₹$]?(\d{1,6}\.\d{2})"   # ₹ or $ OCR variants
+            r"[.\s]*(\d{1,6}\.\d{2})\s+"         # gst amount (OCR sometimes inserts ". " before)
+            r"[₹$]?(\d{1,6}\.\d{2})"
         )
 
-        # Pattern B — HSN-first reversed: HSN INR price disc% gst% gstAmt total NAME QTY
+        # Pattern B — HSN-first: HSN INR price disc% gst% gstAmt total NAME QTY
         patB = re.compile(
             r"(\d{6,8})\s+"
             r"(INR|USD)\s+"
@@ -403,7 +417,7 @@ class MotorolaInvoiceReader:
             r"(\d{1,3})(?=\s|$)"
         )
 
-        # Pattern C — QTY-first reversed: QTY HSN INR price disc% gst% gstAmt total NAME
+        # Pattern C — QTY-first: QTY HSN INR price disc% gst% gstAmt total NAME
         patC = re.compile(
             r"(\d{1,3})\s+"
             r"(\d{6,8})\s+"
@@ -489,56 +503,47 @@ class MotorolaInvoiceReader:
 
     # =========================================================
     # LABOUR FEE
-    # Invoice structure:
-    #   MAJOR COMPONENT  0.00%  INR  500.00  0.00%  18.00  90.00  ₹590.00
-    #   columns:         disc%  cur  price   disc%  gst%   gstAmt  laborAmt
-    # After normalisation ₹590.00 → 590.00 (₹ digit '7' removed)
     # =========================================================
+
     def _get_labor_section(self, text):
-        """Return just the LABOR FEE section text."""
         m = re.search(r"LABOR\s+FEE[:\s]*(.+?)(?=TOTAL\s+SERVICE\s+FEE|$)", text, re.DOTALL)
         return m.group(1) if m else ""
 
     def _get_repair_charge(self, text):
         labor = self._get_labor_section(text)
-        # Layout A: "MAJOR COMPONENT ... INR 500.00" (label first)
         m = re.search(r"MAJOR\s+COMPONENT.{0,30}?INR\s+(\d{1,6}\.\d{2})", labor)
         if m:
             return float(m.group(1))
-        # Layout B: "500.00 0.00% 0.00% ... MAJOR COMPONENT INR" (values first)
-        m = re.search(r"(\d{1,6}\.\d{2})\s+\d+\.\d+%\s+\d+\.\d+%\s+\d+\.\d+\s+\d+\.\d+\s+\d{1,6}\.\d{2}\s+MAJOR", labor)
+        m = re.search(
+            r"(\d{1,6}\.\d{2})\s+\d+\.\d+%\s+\d+\.\d+%\s+\d+\.\d+\s+\d+\.\d+\s+\d{1,6}\.\d{2}\s+MAJOR",
+            labor
+        )
         return float(m.group(1)) if m else None
 
     def _get_repair_discount_pct(self, text):
         labor = self._get_labor_section(text)
         pcts = re.findall(r"(\d{1,3}\.\d{2})%", labor)
-        # First two are discount%, take the second (price discount)
         return float(pcts[1]) if len(pcts) >= 2 else (float(pcts[0]) if pcts else None)
 
     def _get_labor_gst_rate(self, text):
         labor = self._get_labor_section(text)
-        # Layout A: after disc% INR price disc% → gst_rate
         m = re.search(
             r"MAJOR\s+COMPONENT\s+\d+\.\d+%\s+INR\s+\d+\.\d+\s+\d+\.\d+%\s+(\d{1,2}\.\d{2})",
             labor
         )
         if m:
             return float(m.group(1))
-        # Layout B: "500.00 0.00% 0.00% 18.00 90.00 590.00 MAJOR COMPONENT"
-        # decimals: [500.00, 0.00, 0.00, 18.00, 90.00, 590.00] → index 3 = gst_rate
         decimals = re.findall(r"(\d{1,6}\.\d{2})", labor)
         return float(decimals[3]) if len(decimals) >= 4 else None
 
     def _get_labor_gst_amount(self, text):
         labor = self._get_labor_section(text)
-        # Layout A
         m = re.search(
             r"MAJOR\s+COMPONENT\s+\d+\.\d+%\s+INR\s+\d+\.\d+\s+\d+\.\d+%\s+\d+\.\d+\s+(\d{1,6}\.\d{2})",
             labor
         )
         if m:
             return float(m.group(1))
-        # Layout B: decimals index 4 = gst_amount
         decimals = re.findall(r"(\d{1,6}\.\d{2})", labor)
         return float(decimals[4]) if len(decimals) >= 5 else None
 
@@ -546,12 +551,10 @@ class MotorolaInvoiceReader:
         labor  = self._get_labor_section(text)
         repair = self._get_repair_charge(text)
         gst_r  = self._get_labor_gst_rate(text) or 18.0
-        # Layout A: ₹ symbol before labor amount
         m = re.search(r"MAJOR\s+COMPONENT.+?[₹](\d{1,6}\.\d{2})", labor, re.DOTALL)
         if m:
             raw = float(m.group(1))
             return self._fix_total(raw, repair, gst_r) if repair else raw
-        # Layout B: last decimal in section = labor amount
         decimals = re.findall(r"(\d{1,6}\.\d{2})", labor)
         if decimals:
             raw = float(decimals[-1])
@@ -561,13 +564,12 @@ class MotorolaInvoiceReader:
     # =========================================================
     # TOTALS
     # =========================================================
+
     def _get_total_service_fee(self, text):
         m = re.search(r"TOTAL\s+SERVICE\s+FEE[:\s]*[₹$]?(\d+\.?\d*)", text)
         if not m:
             return None
         val = float(m.group(1))
-        # ₹ or $ OCR prefix digit corruption: e.g. ₹30156.73 → 730156.73
-        # A real service fee is unlikely to exceed 1,00,000 (100k INR)
         if val > 100000:
             s = str(val)
             try:
@@ -579,16 +581,15 @@ class MotorolaInvoiceReader:
         return val
 
     def _get_amount_in_words(self, text):
-        # Layout A: "TOTAL AMOUNT IN WORDS: SEVEN THOUSAND..."
         m = re.search(
-            r"TOTAL\s+AMOUNT\s+IN\s+WORDS[:\s]*(.+?)(?=TERMS|CONDITIONS|REMARKS|DECLARATION|CUSTOMER\s+SIGNATURE|$)",
+            r"TOTAL\s+AMOUNT\s+IN\s+WORDS[:\s]*(.+?)"
+            r"(?=TERMS|CONDITIONS|REMARKS|DECLARATION|CUSTOMER\s+SIGNATURE|$)",
             text, re.DOTALL
         )
         if m:
             val = re.sub(r"\s+", " ", m.group(1)).strip()
             if len(val) > 5:
                 return val[:200]
-        # Layout B: "TOTAL <words> AMOUNT IN WORDS" (words sandwiched between labels)
         m = re.search(
             r"TOTAL\s+SERVICE\s+FEE.{0,30}?\d+\.\d+\s+TOTAL\s+(.+?)\s+AMOUNT\s+IN\s+WORDS",
             text, re.DOTALL
@@ -600,6 +601,7 @@ class MotorolaInvoiceReader:
     # =========================================================
     # Luhn IMEI validation
     # =========================================================
+
     def _valid_imei(self, value):
         if len(value) != 15 or not value.isdigit():
             return False
