@@ -1,5 +1,3 @@
-
-
 import cv2
 import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter
@@ -26,25 +24,117 @@ except Exception:
 # ── pdf2image ────────────────────────────────────────────────────────────────
 try:
     from pdf2image import convert_from_path, convert_from_bytes
-    PDF_OK = True
+    PDF2IMAGE_OK = True
 except Exception:
-    PDF_OK = False
-    print("[WARN] pdf2image not available; PDF support disabled.")
+    PDF2IMAGE_OK = False
+    print("[WARN] pdf2image not available; falling back to pypdfium2 for PDFs.")
+
+# ── pypdfium2 (fallback PDF renderer) ───────────────────────────────────────
+try:
+    import pypdfium2 as pdfium
+    PDFIUM_OK = True
+except Exception:
+    PDFIUM_OK = False
+
+if not PDF2IMAGE_OK and not PDFIUM_OK:
+    print("[WARN] Neither pdf2image nor pypdfium2 available; PDF support disabled.")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# ALL pyzbar symbol types (cover every standard)
-# ─────────────────────────────────────────────────────────────────────────────
-ALL_SYMBOLS = None  # None = let pyzbar decide (auto-detect everything)
-
 # Scales and angles for multi-pass
-SCALES  = [0.75, 1.0, 1.5, 2.0, 3.0]
-ANGLES  = [0, 90, 180, 270]
+# ─────────────────────────────────────────────────────────────────────────────
+SCALES = [0.75, 1.0, 1.5, 2.0, 3.0]
+ANGLES = [0, 90, 180, 270]
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# OpenCV QR helpers  (ported from decode_invoice_qr)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _try_decode_qr_image(gray: np.ndarray, detector: cv2.QRCodeDetector) -> str | None:
+    """
+    Attempt OpenCV QR detection on a grayscale image using several
+    contrast / threshold pre-processing variants.  Returns the first
+    decoded string or None.
+    """
+    variants: list[np.ndarray] = [gray]
+
+    # CLAHE contrast enhancement
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    enhanced = clahe.apply(gray)
+    variants.append(enhanced)
+
+    # Sharpened
+    kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
+    variants.append(cv2.filter2D(enhanced, -1, kernel))
+
+    # Adaptive threshold
+    variants.append(
+        cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY, 11, 2,
+        )
+    )
+
+    # Otsu threshold
+    _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    variants.append(otsu)
+
+    # Inverted
+    variants.append(cv2.bitwise_not(gray))
+
+    for v in variants:
+        try:
+            data, _, _ = detector.detectAndDecode(v)
+            if data:
+                return data.strip()
+        except Exception:
+            pass
+
+        # Also try at 2× upscale for small QR codes
+        big = cv2.resize(v, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        try:
+            data, _, _ = detector.detectAndDecode(big)
+            if data:
+                return data.strip()
+        except Exception:
+            pass
+
+    return None
+
+
+def _parse_qr_data(raw: str) -> dict:
+    """
+    Parse a raw QR string into a structured dict.
+    Handles common key=value / key:value formats; otherwise returns {"raw": raw}.
+    """
+    result: dict = {"raw": raw}
+    # Try "KEY:VALUE" or "KEY=VALUE" line-by-line format
+    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    parsed = {}
+    for line in lines:
+        for sep in ("=", ":"):
+            if sep in line:
+                k, _, v = line.partition(sep)
+                k = k.strip()
+                v = v.strip()
+                if k:
+                    parsed[k] = v
+                break
+    if parsed:
+        result.update(parsed)
+    return result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 class BarcodeReader:
     """
     Universal barcode & QR code reader.
+
+    Engines used (in order, all combined):
+      1. pyzbar      – CODE128, CODE39, EAN-8/13, UPC-A/E, ITF, QR, PDF417, Aztec, …
+      2. pylibdmtx   – Data Matrix
+      3. OpenCV       – QR codes (robust fallback, especially for invoice / dense QRs)
 
     Usage:
         reader = BarcodeReader()
@@ -55,41 +145,67 @@ class BarcodeReader:
 
     Returns:
         {
-          "imei":   [...],
-          "qr":     [...],
-          "serial": [...],
-          "other":  [...],   # all other barcodes
-          "raw":    [{"type": "CODE128", "value": "...", "source": "page1"}, ...]
+          "imei":          [...],
+          "qr":            [...],
+          "serial_number": [...],
+          "other":         [...],   # all other barcodes
+          "raw":           [{"type": "CODE128", "value": "...", "source": "page1"}, ...]
         }
     """
 
+    def __init__(self):
+        # Shared OpenCV QR detector instance (thread-safe for detection)
+        self._cv_qr = cv2.QRCodeDetector()
+
     # ── Public API ────────────────────────────────────────────────────────────
-    def read(self, image_input, source_label: str = ""):
+    def read(self, image_input, source_label: str = "") -> dict:
         raw = self._read_input(image_input, source_label)
         return self._classify(raw)
 
+    def decode_invoice_qr(self, file_path: str) -> dict | None:
+        """
+        Convenience wrapper: decode the first QR code found in a file
+        (PDF or image) and return a parsed key-value dict.
+        Returns None if no QR found.
+        """
+        try:
+            if file_path.lower().endswith(".pdf"):
+                pages = self._pdf_to_pil_pages(file_path)
+                for pil_img in pages[:2]:          # check first 2 pages
+                    gray = cv2.cvtColor(
+                        np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2GRAY
+                    )
+                    raw = _try_decode_qr_image(gray, self._cv_qr)
+                    if raw:
+                        return _parse_qr_data(raw)
+                return None
+            else:
+                img = cv2.imread(file_path)
+                if img is None:
+                    return None
+                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                raw = _try_decode_qr_image(gray, self._cv_qr)
+                return _parse_qr_data(raw) if raw else None
+        except Exception:
+            return None
+
     # ── Input router ─────────────────────────────────────────────────────────
     def _read_input(self, image_input, source_label: str):
-        # PDF
         if isinstance(image_input, str) and image_input.lower().endswith(".pdf"):
             return self._read_pdf(image_input)
 
-        # Bytes (PDF or image)
         if isinstance(image_input, (bytes, bytearray)):
             if image_input[:4] == b"%PDF":
                 return self._read_pdf_bytes(image_input)
             pil = Image.open(io.BytesIO(image_input))
             return self._read_pil(pil, source_label or "bytes")
 
-        # PIL Image
         if isinstance(image_input, Image.Image):
             return self._read_pil(image_input, source_label or "pil")
 
-        # numpy / cv2 array
         if isinstance(image_input, np.ndarray):
             return self._read_cv2(image_input, source_label or "array")
 
-        # File path
         if isinstance(image_input, str):
             img = cv2.imread(image_input, cv2.IMREAD_COLOR)
             if img is None:
@@ -100,19 +216,39 @@ class BarcodeReader:
         raise TypeError(f"Unsupported input type: {type(image_input)}")
 
     # ── PDF ───────────────────────────────────────────────────────────────────
+    def _pdf_to_pil_pages(self, path_or_bytes) -> list[Image.Image]:
+        """Render PDF pages to PIL images at 300 DPI using best available library."""
+        if PDF2IMAGE_OK:
+            if isinstance(path_or_bytes, (bytes, bytearray)):
+                return convert_from_bytes(path_or_bytes, dpi=300)
+            return convert_from_path(path_or_bytes, dpi=300)
+
+        if PDFIUM_OK:
+            if isinstance(path_or_bytes, (bytes, bytearray)):
+                doc = pdfium.PdfDocument(path_or_bytes)
+            else:
+                doc = pdfium.PdfDocument(path_or_bytes)
+            pages = []
+            scale = 300 / 72          # 300 DPI
+            for i in range(len(doc)):
+                bitmap = doc[i].render(scale=scale, rotation=0)
+                pages.append(bitmap.to_pil())
+            doc.close()
+            return pages
+
+        raise RuntimeError(
+            "No PDF renderer available. Install pdf2image or pypdfium2."
+        )
+
     def _read_pdf(self, path: str):
-        if not PDF_OK:
-            raise RuntimeError("pdf2image not installed. Run: pip install pdf2image")
-        pages = convert_from_path(path, dpi=300)
+        pages = self._pdf_to_pil_pages(path)
         results = []
         for i, page in enumerate(pages):
             results += self._read_pil(page, f"page{i+1}")
         return results
 
     def _read_pdf_bytes(self, data: bytes):
-        if not PDF_OK:
-            raise RuntimeError("pdf2image not installed. Run: pip install pdf2image")
-        pages = convert_from_bytes(data, dpi=300)
+        pages = self._pdf_to_pil_pages(data)
         results = []
         for i, page in enumerate(pages):
             results += self._read_pil(page, f"page{i+1}")
@@ -169,52 +305,50 @@ class BarcodeReader:
                 rotated = self._rotate(scaled, angle)
                 results += self._full_scan(rotated, label)
                 if results:
-                    return results   # stop early when found
+                    return results
         return results
 
-    # ── All image variants (contrast, threshold, invert…) ────────────────────
+    # ── All image variants ────────────────────────────────────────────────────
     def _make_variants(self, img: np.ndarray):
         variants = [img]
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-        # CLAHE enhanced
         clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
         enhanced = clahe.apply(gray)
         variants.append(cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR))
 
-        # Sharpened
-        kernel = np.array([[0,-1,0],[-1,5,-1],[0,-1,0]])
+        kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
         sharp = cv2.filter2D(enhanced, -1, kernel)
         variants.append(cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR))
 
-        # Adaptive threshold (good for dark/low-contrast barcodes)
         thresh = cv2.adaptiveThreshold(
             gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
             cv2.THRESH_BINARY, 11, 2)
         variants.append(cv2.cvtColor(thresh, cv2.COLOR_GRAY2BGR))
 
-        # Inverted (white-on-black barcodes)
         inverted = cv2.bitwise_not(gray)
         variants.append(cv2.cvtColor(inverted, cv2.COLOR_GRAY2BGR))
 
-        # Otsu threshold
         _, otsu = cv2.threshold(gray, 0, 255,
                                 cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         variants.append(cv2.cvtColor(otsu, cv2.COLOR_GRAY2BGR))
 
         return variants
 
-    # ── Decode with all available engines ────────────────────────────────────
+    # ── Decode with ALL engines ───────────────────────────────────────────────
     def _decode_all_engines(self, img: np.ndarray, label: str):
         results = []
 
-        # Engine 1: pyzbar (CODE128, CODE39, EAN, UPC, QR, PDF417, Aztec, etc.)
+        # Engine 1: pyzbar
         if PYZBAR_OK:
             results += self._pyzbar(img, label)
 
         # Engine 2: pylibdmtx (Data Matrix)
         if DMTX_OK:
             results += self._dmtx(img, label)
+
+        # Engine 3: OpenCV QR detector (new — handles dense/invoice QRs well)
+        results += self._opencv_qr(img, label)
 
         return results
 
@@ -223,7 +357,6 @@ class BarcodeReader:
         try:
             rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
             pil = Image.fromarray(rgb)
-            # Decode all symbol types (pass symbols=None or list ALL)
             decoded = _pyzbar_decode(pil)
         except Exception:
             return []
@@ -238,11 +371,11 @@ class BarcodeReader:
                 results.append({
                     "type": obj.type,
                     "value": value,
-                    "source": label
+                    "source": label,
                 })
         return results
 
-    # ── pylibdmtx wrapper (Data Matrix) ──────────────────────────────────────
+    # ── pylibdmtx wrapper ────────────────────────────────────────────────────
     def _dmtx(self, img: np.ndarray, label: str):
         try:
             rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -261,9 +394,26 @@ class BarcodeReader:
                 results.append({
                     "type": "DATAMATRIX",
                     "value": value,
-                    "source": label
+                    "source": label,
                 })
         return results
+
+    # ── OpenCV QR wrapper (Engine 3 — new) ───────────────────────────────────
+    def _opencv_qr(self, img: np.ndarray, label: str) -> list[dict]:
+        """
+        Use OpenCV's built-in QRCodeDetector.  Works well on high-DPI
+        invoice / document QR codes where pyzbar sometimes fails.
+        Runs all pre-processing variants internally via _try_decode_qr_image.
+        """
+        try:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        except Exception:
+            return []
+
+        value = _try_decode_qr_image(gray, self._cv_qr)
+        if value:
+            return [{"type": "QRCODE", "value": value, "source": label}]
+        return []
 
     # ── Region proposal (gradient-based) ─────────────────────────────────────
     def _detect_regions(self, gray: np.ndarray):
@@ -274,7 +424,6 @@ class BarcodeReader:
         blurred = cv2.GaussianBlur(gradient, (9, 9), 0)
         _, thresh = cv2.threshold(blurred, 150, 255, cv2.THRESH_BINARY)
 
-        # Try to close gaps in barcodes (horizontal bars)
         for ksize in [(21, 7), (15, 5), (7, 7)]:
             kernel = cv2.getStructuringElement(cv2.MORPH_RECT, ksize)
             closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
@@ -288,7 +437,6 @@ class BarcodeReader:
             for c in contours:
                 x, y, w, h = cv2.boundingRect(c)
                 if w > 80 and h > 30:
-                    # Add padding
                     pad = 10
                     x = max(0, x - pad)
                     y = max(0, y - pad)
@@ -323,7 +471,7 @@ class BarcodeReader:
             "qr":            list(dict.fromkeys(qr)),
             "serial_number": list(dict.fromkeys(serial)),
             "other":         self._dedup_dicts(other),
-            "raw":           raw
+            "raw":           raw,
         }
 
     # ── Helpers ───────────────────────────────────────────────────────────────
@@ -345,7 +493,7 @@ class BarcodeReader:
     def _enhance_gray(self, gray):
         clahe = cv2.createCLAHE(clipLimit=3.0)
         contrast = clahe.apply(gray)
-        kernel = np.array([[0,-1,0],[-1,5,-1],[0,-1,0]])
+        kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
         return cv2.filter2D(contrast, -1, kernel)
 
     def _deduplicate_raw(self, results):
@@ -369,14 +517,12 @@ class BarcodeReader:
         return out
 
     def _looks_like_serial(self, val):
-        """Heuristic: alphanumeric, 6–30 chars, not all digits (that'd be IMEI or EAN)."""
         stripped = val.strip()
         return (6 <= len(stripped) <= 30
                 and stripped.isalnum()
                 and not stripped.isdigit())
 
     def _is_valid_imei(self, value):
-        """Luhn checksum validation for 15-digit IMEI."""
         if not value.isdigit() or len(value) != 15:
             return False
         digits = [int(d) for d in value]

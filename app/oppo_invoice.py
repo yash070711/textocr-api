@@ -1,20 +1,4 @@
-"""
-Dowson Technology (OPPO) — Tax Invoice Parser
-==============================================
-Built against real PaddleOCR output. Handles:
-  • Fullwidth colons  ：  (U+FF1A) as well as ASCII  :
-  • Bill From / Bill To merged on the same line by OCR
-  • Description + material_code split across two lines
-  • Totals on page 2 (second chunk of raw_text)
-  • All columns present: sl_no, description, material_code, hsn_sac,
-    quantity, uqc, rate, line_net_amount, discount, taxable_value,
-    gst_rate%, gst_amount
 
-Entry points
-------------
-  parse_oppo_invoice(raw_input)   ← main.py  (str | list[str] | list[dict])
-  extract_oppo_invoice(pdf_path)  ← standalone CLI
-"""
 
 import re
 import json
@@ -34,11 +18,7 @@ def clean(v) -> str:
 
 
 def _norm(text: str) -> str:
-    """
-    Normalise OCR quirks so all downstream regexes use plain ASCII.
-      ：  →  :
-      strip zero-width spaces, non-breaking spaces
-    """
+   
     text = text.replace("\uff1a", ":")   # fullwidth colon → ASCII colon
     text = text.replace("\u200b", "")    # zero-width space
     text = text.replace("\xa0", " ")     # non-breaking space
@@ -76,14 +56,7 @@ def rx(text: str, pattern: str, group: int = 1, flags: int = 0) -> str:
 # ─────────────────────────────────────────────
 
 def parse_header(text: str) -> dict:
-    """
-    Real OCR lines (after norm):
-      Invoice No.:130205I25261578  Date:2026-01-07  Ship To
-      Order No:OIS016061-AS2512240010  BUYER_NAME  PIN Code
-      IMEI/SN:866410074758610  IMEI/SN (New)  Address:...
-      Model:OPPO F29 5G(8GB+128GB)  Model (New)
-      Color:Glacier Blue  Color (New)  City  Consignee's GSTIN:...
-    """
+    
     return {
         "invoice_no":      re.sub(r"l(?=[0-9])", "I", rx(text, r"[Ii]?nvoice\s*No[.\s]*:\s*([A-Za-z0-9]+)")),
         "invoice_date":    rx(text, r"Date\s*:\s*(\d{4}-\d{2}-\d{2}|\d{2}[./]\d{2}[./]\d{4})"),
@@ -100,11 +73,7 @@ def parse_header(text: str) -> dict:
 # ─────────────────────────────────────────────
 
 def _seller_city(text: str) -> str:
-    """
-    Find seller City by scanning text AFTER "Contact No:" to avoid
-    picking up buyer's "City: New Delhi" which appears earlier.
-    e.g. OCR order: "City: New Delhi" (buyer) → "Contact No: ..." → "City: Purnia" (seller)
-    """
+   
     m = re.search(r"Contact\s*No\s*:", text, re.IGNORECASE)
     if m:
         after = text[m.start():]
@@ -116,14 +85,7 @@ def _seller_city(text: str) -> str:
 
 
 def parse_seller(text: str) -> dict:
-    """
-    Real OCR (Bill From and Bill To are on SAME line):
-      SELLER_NAME:Dowson Technology Private Limited-Bihar  BUYER_NAME:INFINITY...
-      Bill from:Ground Floor, Khiru Chowk...  SNtSa tPeR:IDelhi City
-      Contact No:+91 9264456124  City:Purnia  New Delhi...
-      CIN No:U52609UR2019PTC009666  Pan No:AAHCD1631J  PIN Code  E-Mail
-      Seller's GSTIN:10AAHCD1631J1Z5  PIN Code:854301  Place of Supply:Bihar...
-    """
+   
     # Seller name — after SELLER_NAME: until BUYER_NAME
     name = rx(text, r"SELLER[_ ]?NAME\s*:\s*(.+?)(?=\s*BUYER[_ ]?NAME|\s*$)", flags=re.MULTILINE)
 
@@ -159,12 +121,7 @@ def parse_seller(text: str) -> dict:
 # ─────────────────────────────────────────────
 
 def parse_buyer(text: str) -> dict:
-    """
-    Real OCR:
-      BUYER_NAME:INFINITY ASSURANCE SOLUTIO  Contact:9122197000
-      Address:Ground Floor, 24, Udhyog Sheel Mahila...  New Delhi, South Delhi, Delhi, 110076
-      Place of Supply:Bihar  Buyer's GSTIN:07AADCI4700R1ZB
-    """
+   
     gstin_all = re.findall(r"\b([0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b", text)
 
     name    = rx(text, r"BUYER[_ ]?NAME\s*:\s*(.+?)(?=\s*Contact\s*:|\s*$)", flags=re.MULTILINE)
@@ -197,27 +154,7 @@ def parse_buyer(text: str) -> dict:
 # ─────────────────────────────────────────────
 
 def parse_line_items(text: str) -> list:
-    """
-    Real OCR layout — description and material_code are on SEPARATE lines:
-
-      Display ass  621029000
-      1            85177990  1  UOM  6999.00  6999.00  0.00  5931.36  18  1067.64
-      embly        505
-      Battery cov  621033000
-      2            85177990  1  UOM  1699.00  1699.00  0.00  1439.83  18  259.17
-      er           573
-      621034000
-      3  Camera    85258900  1  UOM  1299.00  1299.00  0.00  1100.85  18  198.15
-      255
-      Service Cha  Service Cha
-      4            998716    UOM   295.00  0.00  250.00  18  45.00
-      rges         rges
-
-    Strategy:
-      1. Find the numeric data line for each sl_no
-      2. Re-assemble description from OCR fragments near that line
-      3. Re-assemble material_code similarly
-    """
+   
 
     # ── Isolate the items section ─────────────────────────────────────────
     sec_m = re.search(
@@ -228,13 +165,7 @@ def parse_line_items(text: str) -> list:
     lines   = section.splitlines()
 
     # ── Step 1: Compile row-detection patterns ────────────────────────────
-    # A  full_sl      : sl_no, 8-digit HSN, qty, IGST only
-    # B  full_sl_cgst : sl_no, 8-digit HSN, qty, CGST+SGST columns
-    # C  full_no_sl   : no sl_no, 8-digit HSN, qty, IGST
-    # D  svc_sl       : sl_no, 6/7-digit HSN, no qty, IGST
-    # E  svc_sl_cgst  : sl_no, 6/7-digit HSN, no qty, CGST+SGST
-    # F  svc_no_sl    : no sl_no, 6/7-digit HSN, no qty, IGST
-    # GST rate may be integer (18) or decimal (9.0)
+   
 
     # IGST: rate net disc taxable  igst_rate igst_amt  (end of line)
     full_with_sl = re.compile(
@@ -444,14 +375,7 @@ def parse_line_items(text: str) -> list:
 
     # ── Step 3 helper: look up description for sl_no + hsn ────────────────
     def _desc_from_context(lines, idx, hsn, sl=None):
-        """
-        Resolve item description.
-
-        Priority:
-            1. Pre-built sl_desc_map  (exact adjacent-line extraction)
-            2. HSN canonical map      (fallback when OCR yields nothing useful)
-            3. Raw HSN code           (last resort)
-        """
+        
         # ── Step 3a: use pre-built map keyed by sl_no ─────────────────────
         if sl and sl in sl_desc_map:
             return sl_desc_map[sl]
@@ -465,7 +389,7 @@ def parse_line_items(text: str) -> list:
 
     # ── Step 4: Helper — reconstruct material_code ────────────────────────
     def _mat_from_context(lines, idx):
-        """Reconstruct material_code by scanning lines around the data line."""
+     
         candidates = []
         for i in range(max(0, idx - 3), min(len(lines), idx + 3)):
             line = lines[i].strip()
@@ -581,16 +505,7 @@ def parse_line_items(text: str) -> list:
 # ─────────────────────────────────────────────
 
 def _parse_columnar(section: str, desc_map: dict) -> list:
-    """
-    Handle OCR where each column value is on its own line, e.g.:
-      85177990        ← hsn
-      1               ← qty
-      UOM             ← uqc
-      3199.00         ← rate
-      ...
-    Strategy: find all HSN codes in section, then collect the next
-    consecutive numeric tokens as the amounts.
-    """
+    
     items = []
     lines = [l.strip() for l in section.splitlines() if l.strip()]
 
@@ -675,11 +590,7 @@ def _parse_columnar(section: str, desc_map: dict) -> list:
 # ─────────────────────────────────────────────
 
 def _line_items_fallback(section: str) -> list:
-    """
-    Fallback: scan for each HSN code in section, then collect the
-    first 4+ decimal amounts that follow it (handles fragmented OCR).
-    Works for both 8-digit (goods) and 6-digit (services) HSN codes.
-    """
+   
     DESC_MAP = {
         "85177990": "Display Assembly",
         "85258900": "Camera",
@@ -766,17 +677,7 @@ def _line_items_fallback(section: str) -> list:
 # ─────────────────────────────────────────────
 
 def parse_totals(text: str) -> dict:
-    """
-    Real OCR (page 2):
-      Total: 3  10292.00  0.00  8722.04  1569.96
-      Total Taxable Value:  8722.04  IGST Tax Amount:  1569.96
-      Outstanding payable amount under scheme: 0
-      Deductible Payable by customer: 0
-      Total payable by customer: 10292.00
-      Round off: 0.00
-      Grand total in figures: 10292.00
-      Grand total in words: Ten Thousand Two Hundred Ninety-Two Only
-    """
+    
     total_m = re.search(
         r"[T]?otal\s*[:\s]\s*(\d+)[\s\n]+([\d,]+\.\d{2})[\s\n]+([\d,]+\.\d{2})[\s\n]+([\d,]+\.\d{2})",
         text, re.IGNORECASE
@@ -826,13 +727,7 @@ def parse_payment(text: str) -> dict:
 # ─────────────────────────────────────────────
 
 def parse_oppo_invoice(raw_input) -> dict:
-    """
-    Called from main.py:
-        lines = run_ocr(filename)
-        data  = parse_oppo_invoice(lines)
-
-    Accepts: str | list[str] | list[dict]
-    """
+   
     text = to_text(raw_input)
     if not text or not text.strip():
         return _empty("No usable text")
