@@ -943,11 +943,11 @@ from app.kyc_parser import parse_kyc
 from app.vivo_invoice import parse_invoice_dynamic
 from app.excel_image_mapper import process_excel_smart
 from app.reliancepdf import extract_po
-
+from fastapi.middleware.cors import CORSMiddleware
 # from app.whisper_service import whisper_model
 
 from app.motorola_invoice import MotorolaInvoiceReader   # ← import
-
+from fastapi.middleware.cors import CORSMiddleware
 def parse_motorola_invoice(ocr_data):                    # ← helper
     reader = MotorolaInvoiceReader()
     return reader.read_from_ocr(ocr_data)
@@ -956,7 +956,13 @@ def parse_motorola_invoice(ocr_data):                    # ← helper
 # ─────────────────────────────────────────────
 
 app = FastAPI(title="OCR + System Config API", version="2.0.0")
-
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # later change to your domain
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 reader          = HybridImeiReader()
 barcode_reader  = BarcodeReader()
 purchase_reader = PurchaseDeviceReader()
