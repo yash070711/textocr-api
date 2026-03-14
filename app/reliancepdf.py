@@ -30,13 +30,7 @@ def collapse(s):
     return re.sub(r'\s+', ' ', s or '').strip() or None
 
 def fix_spaces(text):
-    """
-    pdfplumber sometimes merges words (e.g. 'HAIREFSBS' instead of 'HAI REF SBS').
-    We can't fully reverse this, but we restore spaces around known separators
-    and between lowercase→uppercase transitions where possible.
-    For material_description, we rely on the annexure article_desc which has
-    better spacing. Here we just collapse any existing spaces.
-    """
+   
     if not text:
         return text
     return re.sub(r'\s+', ' ', text).strip()
@@ -47,11 +41,7 @@ def fix_spaces(text):
 # ════════════════════════════════════════════════════════════════
 
 def extract_header(pages_text: dict, page1_table_cells: dict = None) -> dict:
-    """
-    Full extraction of all header fields visible on page 1.
-    Covers: buyer info, PO identity, vendor details, delivery details,
-            site GSTN, financials, payment/delivery terms, registered office, CIN.
-    """
+   
     full_text = '\n'.join(pages_text.values())
     page1_text = pages_text.get(1, full_text)
     cells = page1_table_cells or {}

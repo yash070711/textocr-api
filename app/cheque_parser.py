@@ -294,28 +294,11 @@ def parse_cheque(ocr_lines: List[Dict[str, str]]) -> Dict[str, any]:
     result["cheque_number"]  = extract_cheque_number(lines, raw)
     result["branch"]         = extract_branch(raw)
 
-    # ── Account holder name ─────────────────────────────────────────────
-
-    # PRE-CHECK: scan for long full-name lines (3+ ALL-CAPS words, no junk)
-    # catches "CHITTIREDDY VISHNU VARDHAN REDDY" style names
-    _name_skip = {
-        "PAYABLE","SIGN","ABOVE","IFSC","BANK","FLOOR","WARD","PIN","BRANCH",
-        "VALID","MONTHS","ONLY","BEARER","RUPEES","CENTRAL","STATE","PUNJAB",
-        "NATIONAL","INDIA","LIMITED","CANCELLED","ACCOUNT","PLEASE","BRANCHES",
-        "RTGS","NEFT","CODE","DATE","PAY","OR","ANDHRA","UNION","KOTAK","HDFC",
-        "ICICI","AXIS","SBI","IDFC","IDBI","YES","CANARA","BEARER","NOW",
-    }
-    for _line in texts:
-        _stripped = _line.strip()
-        _words = _stripped.split()
-        if len(_words) >= 2 and _stripped.isupper() and len(_stripped) >= 8:
-            if not re.search(r"\d", _stripped):
-                if not any(w.upper() in _name_skip for w in _words):
-                    result["account_holder_name"] = _stripped.title()
-                    break
-
-    # FALLBACK: spaCy NER + anchor regex + heuristic
-    if not result["account_holder_name"]:
-        result["account_holder_name"] = extract_customer_name(texts, raw)
+    # ── Account holder name ─────────────────────────────────────────────────
+    # NOTE: The old PRE-CHECK loop that used to be here has been REMOVED.
+    # It was scanning raw_text from line 0 upward and grabbing OCR garbage
+    # like "HTEAY FC" (from the SBI watermark background) before the smart
+    # extractor could run. name_extractor.py handles everything now.
+    result["account_holder_name"] = extract_customer_name(texts, raw)
 
     return result

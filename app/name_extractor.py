@@ -1,209 +1,497 @@
 """
 name_extractor.py
 ─────────────────
-Smart name extractor for Indian bank documents (cheque, passbook, etc.)
+Finds person names in Indian cheque OCR by scanning the BOTTOM HALF
+of raw_text for lines containing trigger words (honorifics, common
+Indian surnames, title prefixes).
 
-Strategy (in priority order):
-  1. spaCy NER  → detects PERSON and ORG entities
-  2. Regex anchors → lines after "Name:", "A/C Holder:", "Pay:", etc.
-  3. ALL-CAPS heuristic → 2–4 word uppercase names (fallback)
+Core idea (your suggestion):
+    If a line contains "MR", "MRS", "KUMAR", "SHARMA", "SINGH" etc.
+    → that line IS the name, or the name is on the line just before/after it.
 
-Install once:
-    pip install spacy
-    python -m spacy download en_core_web_sm
+No API key. No paid service. Works with zero extra libraries installed.
+Optional: pip install spacy nltk transformers torch
 """
 
 import re
-from typing import Optional, List
-
-# ── spaCy lazy-load (only loads once) ──────────────────────────────────────
-_nlp = None
-
-def _get_nlp():
-    global _nlp
-    if _nlp is None:
-        try:
-            import spacy
-            _nlp = spacy.load("en_core_web_sm")
-        except OSError:
-            # Model not downloaded yet
-            import subprocess, sys
-            subprocess.run([sys.executable, "-m", "spacy", "download", "en_core_web_sm"],
-                           check=True)
-            import spacy
-            _nlp = spacy.load("en_core_web_sm")
-        except ImportError:
-            _nlp = None  # spaCy not installed — will use regex fallback
-    return _nlp
+from typing import List, Optional, Tuple
 
 
-# ── Junk words that should never be a name ─────────────────────────────────
-JUNK_WORDS = {
-    "BRANCH", "BANK", "IFSC", "MICR", "ACCOUNT", "RUPEES", "PAYABLE",
-    "BEARER", "SIGN", "ABOVE", "VALID", "MONTHS", "ONLY", "FLOOR",
-    "ROAD", "STREET", "NAGAR", "SECTOR", "WARD", "INDIA", "LIMITED",
-    "PRIVATE", "PUBLIC", "STATE", "CENTRAL", "NATIONAL", "PUNJAB",
-    "DATE", "PAY", "OR", "AND", "THE", "FOR", "TRANSFER", "CLEARING",
-    "SAVINGS", "CURRENT", "AMOUNT", "DEBIT", "CREDIT", "BALANCE",
-    "TRANSACTION", "REFERENCE", "PASSBOOK", "CHEQUE", "DEPOSIT",
-    "WITHDRAWAL", "OPENING", "CLOSING", "NOMINATION", "REGISTERED",
-    "JOINT", "MINOR", "GUARDIAN", "OPERATED", "JOINTLY", "EITHER",
-    "POWERED", "GOOGLE", "PHONEPE", "PAYTM", "BHIM", "UPI", "SUCCESS",
-    "DOWNLOAD", "SHARE", "RECEIPT", "PAYMENT", "COMPLETED",
+# ─────────────────────────────────────────────────────────────────────────────
+# TRIGGER WORDS  ← your core idea
+# If ANY of these appear in a line → strong signal it contains a person name
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Honorific prefixes — line almost certainly IS the name
+_HONORIFIC_TRIGGERS = {
+    "MR", "MRS", "MISS", "MS", "DR", "PROF", "ADV",
+    "SHRI", "SHRIMAN", "SMT", "SRIMATI", "KU", "KUMARI",
+    "SRI", "KM", "MAJOR", "CAPT", "COL", "LT",
 }
 
-# ── Anchor patterns (label → name on same or next line) ───────────────────
-ANCHOR_PATTERNS = [
-    # Passbook / bank statement
-    r'(?:ACCOUNT\s*HOLDER|A/?C\s*(?:HOLDER|NAME)|CUSTOMER\s*NAME|NAME)\s*[:\-]\s*([A-Z][A-Za-z\s\.]{3,40})',
-    r'(?:MR|MRS|MS|DR|SHRI|SMT|KU)\.?\s+([A-Z][A-Za-z\s\.]{3,35})',
-    # Cheque
-    r'(?:PAY\s+TO\s+(?:THE\s+ORDER\s+OF)?|PAY)\s*[:\-]?\s*([A-Z][A-Za-z\s\.]{3,40})',
-    r'FOR\s+([A-Z][A-Za-z\s&\.]{5,50})',
-    # Generic label
-    r'(?:BENEFICIARY|PAYEE|REMITTER)\s*[:\-]\s*([A-Z][A-Za-z\s\.]{3,40})',
-]
+# Common Indian surnames — if a line ends with or contains these,
+# the whole line is likely a person name
+_SURNAME_TRIGGERS = {
+    # Pan-India
+    "KUMAR", "KUMARI", "SINGH", "SHARMA", "VERMA", "GUPTA", "MISHRA",
+    "PANDEY", "TIWARI", "TRIVEDI", "SHUKLA", "DUBEY", "PATHAK",
+    "YADAV", "RAJPUT", "THAKUR", "CHAUHAN", "JOSHI", "DIXIT",
+    "SRIVASTAVA", "SAXENA", "MEHTA", "PATEL", "SHAH", "MODI",
+    "DESAI", "DESHPANDE", "KULKARNI", "JAIN", "AGARWAL", "AGRAWAL",
+    "BANSAL", "MITTAL", "GOYAL", "GOEL", "SINGHAL", "ARORA",
+    "MALHOTRA", "CHOPRA", "KHANNA", "KAPOOR", "MEHRA", "ANAND",
+    # South India
+    "NAIR", "MENON", "PILLAI", "IYER", "IYENGAR", "NAIDU",
+    "REDDY", "RAO", "VARMA", "MURTHY", "KRISHNAN", "RAJAN",
+    "SHETTY", "KAMATH", "BHAT", "PAI", "HEGDE", "NAIK",
+    "GOWDA", "SWAMY", "PRASAD", "SUBRAMANIAM",
+    # East India
+    "GHOSH", "MUKHERJEE", "BANERJEE", "CHATTERJEE", "BOSE",
+    "DAS", "ROY", "SEN", "DUTTA", "CHAKRABORTY", "MONDAL",
+    # West India
+    "PATIL", "JADHAV", "SHINDE", "MORE", "KADAM", "KAMBLE",
+    "SAWANT", "PAWAR", "MANE", "GAIKWAD", "KALE", "WAGH",
+    # Muslim surnames
+    "KHAN", "SHAIKH", "SHEIKH", "SIDDIQUI", "ANSARI", "QURESHI",
+    "MIRZA", "HUSSAIN", "ALI", "AHMED", "SYED", "RIZVI",
+    "BHADOURIA", "SIDHIQUE", "SIDDIQ", "FAROOQUI",
+    # Punjabi/Sikh
+    "KAUR", "GILL", "SIDHU", "GREWAL", "DHALIWAL", "SANDHU",
+    "BRAR", "MANN", "VIRK", "DHILLON", "BAJWA", "CHEEMA",
+    # Other common
+    "LAL", "DEVI", "BAI", "BHAI",
+}
+
+# Common Indian FIRST names — strong signal when line contains these
+_FIRSTNAME_TRIGGERS = {
+    "RAHUL", "ROHIT", "AMIT", "VIJAY", "AJAY", "RAVI", "SURESH",
+    "RAMESH", "MAHESH", "DINESH", "GANESH", "RAJESH", "NARESH",
+    "PRIYA", "POOJA", "ANJALI", "DEEPA", "SUNITA", "ANITA",
+    "KRISHNA", "ARJUN", "KIRAN", "MOHAN", "SOHAN", "ROHAN",
+    "AARAV", "ARUN", "VARUN", "TARUN", "NIKHIL", "SUNIL",
+    "SANJAY", "VIJAY", "AJAY", "MANOJ", "VINOD", "PRAMOD",
+    "ALOK", "ASHOK", "DEEPAK", "VIVEK", "RAKESH", "MUKESH",
+    "PRADEEP", "SANDEEP", "KULDEEP", "HARDEEP", "PARDEEP",
+    "SIDHIQUE", "IMRAN", "SALMAN", "AAMIR", "FAISAL", "ZAID",
+    "FATIMA", "AYESHA", "ZARA", "NOOR", "SANA", "HINA",
+    "BALAJI", "VENKAT", "SENTHIL", "KARTHIK", "MURALI", "SRINIVAS",
+}
+
+# All trigger words combined — if a line contains ANY of these,
+# scan it as a name candidate
+_ALL_TRIGGERS = _HONORIFIC_TRIGGERS | _SURNAME_TRIGGERS | _FIRSTNAME_TRIGGERS
+
+# Words that disqualify a line even if it has a trigger word
+_DISQUALIFIERS = {
+    "BANK", "BRANCH", "IFSC", "ACCOUNT", "RUPEES", "PAYABLE",
+    "CHEQUE", "MULTI", "CITY", "BRANCHES", "SAVINGS", "CURRENT",
+    "PLEASE", "VALID", "MONTHS", "ONLY", "BEARER", "SIGN",
+    "TRANSACTION", "REFERENCE", "PAYMENT", "RECEIPT", "BALANCE",
+    "PREFIX", "DEBIT", "CREDIT", "NEFT", "RTGS", "IMPS",
+}
+
+_WATERMARK_RE = re.compile(
+    r'^(STATE\s*BANK|BANK\s*OF\s*INDIA|HTEAY|ATEBAN|STATEB|BANKOF'
+    r'|INDIA\s*STATE|ATEBANKOFINDIASTATE)',
+    re.IGNORECASE,
+)
 
 
-def _is_valid_name(name: str) -> bool:
-    """Return True if the string looks like a real name."""
-    name = name.strip()
-    words = name.split()
+# ─────────────────────────────────────────────────────────────────────────────
+# Indian names database for scoring
+# ─────────────────────────────────────────────────────────────────────────────
 
-    if len(words) < 2:
+_INDIAN_NAMES_DB = (
+    _HONORIFIC_TRIGGERS | _SURNAME_TRIGGERS | _FIRSTNAME_TRIGGERS | {
+    "CHITTIREDDY", "VISHNU", "VARDHAN", "NAGARAJU", "VENKATESWARLU",
+    "SUBRAMANIAN", "LAKSHMINARAYANA", "BALASUBRAMANIAM", "THIRUMALA",
+    "SATYANARAYANA", "VENKATARAMANA", "ANNAMALAI", "PALANISWAMY",
+    "SHANMUGAM", "MURUGESAN", "RAMASWAMY", "GOPALAKRISHNAN",
+    "KRISHNAMURTHY", "VENKATARAMAN", "PARTHASARATHY", "SUBRAMANIAM",
+    "PARAMASIVAM", "DHANDAPANI", "PERIYASAMY", "CHIDAMBARAM",
+    "NATARAJAN", "SUNDARAM", "RAMAMURTHY", "VEERASAMY",
+})
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Safe optional ML imports
+# ─────────────────────────────────────────────────────────────────────────────
+
+_nlp = None
+try:
+    import spacy as _spacy
+    try:
+        _nlp = _spacy.load("en_core_web_trf")
+    except Exception:
+        try:
+            _nlp = _spacy.load("en_core_web_sm")
+        except Exception:
+            _nlp = None
+except ImportError:
+    _nlp = None
+
+_hf_ner = None
+try:
+    from transformers import pipeline as _hf_pipeline
+    _hf_ner = _hf_pipeline(
+        "ner", model="dslim/bert-base-NER",
+        aggregation_strategy="simple", device=-1,
+    )
+except Exception:
+    _hf_ner = None
+
+_nltk = None
+try:
+    import nltk as _nltk_lib
+    _nltk = _nltk_lib
+    for _pkg in ["maxent_ne_chunker", "words", "averaged_perceptron_tagger",
+                 "averaged_perceptron_tagger_eng", "punkt", "punkt_tab"]:
+        try:
+            _nltk.data.find(
+                f"chunkers/{_pkg}" if "chunker" in _pkg
+                else f"taggers/{_pkg}" if "tagger" in _pkg
+                else f"tokenizers/{_pkg}"
+            )
+        except LookupError:
+            _nltk.download(_pkg, quiet=True)
+except ImportError:
+    _nltk = None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _is_watermark(line: str) -> bool:
+    s = line.strip()
+    if len(s) < 4:
+        return True
+    if _WATERMARK_RE.match(s):
+        return True
+    alpha = sum(1 for c in s if c.isalpha())
+    if len(s) > 3 and alpha / len(s) < 0.5:
+        return True
+    return False
+
+
+def _strip_honorific(s: str) -> str:
+    return re.sub(
+        r'^(?:MR|MRS|MISS|MS|DR|PROF|ADV|SHRI|SHRIMAN|SMT|SRIMATI'
+        r'|KU|KUMARI|SRI|KM|MAJOR|CAPT|COL|LT)\.?\s+',
+        '', s, flags=re.IGNORECASE
+    ).strip()
+
+
+def _line_words(line: str) -> List[str]:
+    """Return uppercase words from a line, stripping punctuation."""
+    return [re.sub(r'[^A-Z]', '', w.upper()) for w in line.split()
+            if re.sub(r'[^A-Z]', '', w.upper())]
+
+
+def _has_trigger(line: str) -> bool:
+    """Return True if this line contains any trigger word."""
+    words = set(_line_words(line))
+    return bool(words & _ALL_TRIGGERS)
+
+
+def _has_disqualifier(line: str) -> bool:
+    """Return True if this line contains a disqualifying word."""
+    words = set(_line_words(line))
+    return bool(words & _DISQUALIFIERS)
+
+
+def _is_valid_candidate(line: str) -> bool:
+    """Structural check — no digits, 2–6 words, no special chars."""
+    s = _strip_honorific(line.strip())
+    if not s or re.search(r'\d', s):
         return False
-    if len(name) < 5 or len(name) > 60:
+    words = s.split()
+    if not (2 <= len(words) <= 6):
         return False
-    if re.search(r'\d', name):          # contains digits
+    if len(s) < 4 or len(s) > 70:
         return False
-    if re.search(r'[@#$%&*()_+=<>]', name):
+    if re.search(r'[@#$%&*()_+=<>|/\\{}]', s):
         return False
-
-    # Reject if any word is a known junk word
-    for w in words:
-        if w.upper() in JUNK_WORDS:
-            return False
-
+    if _has_disqualifier(line):
+        return False
     return True
 
 
-def extract_name_spacy(text: str) -> Optional[str]:
-    """Use spaCy NER to find PERSON or ORG entities."""
-    nlp = _get_nlp()
-    if nlp is None:
-        return None
+def _score_name(line: str) -> int:
+    """
+    Score 0–100: how confident are we this line is an Indian person name.
 
-    doc = nlp(text)
+    Scoring:
+      +50  has honorific prefix (MR/MRS/DR/SHRI etc.)
+      +10  per word that matches Indian names DB (max +40)
+      +10  line is ALL CAPS (printed name format)
+      +10  word count is 2–4 (sweet spot for Indian names)
+      -30  contains disqualifier words
+    """
+    score = 0
+    s = line.strip()
 
-    # Prefer PERSON over ORG
-    for ent in doc.ents:
-        if ent.label_ == "PERSON" and _is_valid_name(ent.text):
-            return ent.text.title()
+    # Honorific prefix — very strong signal
+    if re.match(
+        r'^(?:MR|MRS|MISS|MS|DR|PROF|ADV|SHRI|SMT|SRI|KU|KM|MAJOR|CAPT|COL|LT)\.?\s+',
+        s, re.IGNORECASE
+    ):
+        score += 50
 
-    for ent in doc.ents:
-        if ent.label_ == "ORG" and _is_valid_name(ent.text):
-            return ent.text.title()
+    # Indian name word matches
+    clean = _strip_honorific(s)
+    words = _line_words(clean)
+    matched = sum(1 for w in words if w in _INDIAN_NAMES_DB)
+    score += min(matched * 10, 40)
+
+    # All caps = printed name on cheque
+    if clean.isupper() and clean.replace(' ', '').isalpha():
+        score += 10
+
+    # Word count sweet spot
+    if 2 <= len(words) <= 4:
+        score += 10
+
+    # Disqualifier penalty
+    if _has_disqualifier(s):
+        score -= 30
+
+    return max(score, 0)
+
+
+def _normalise(raw: str) -> str:
+    """Strip honorific, return Title Case."""
+    return _strip_honorific(raw.strip()).title()
+
+
+def _bottom_half(texts: List[str]) -> List[str]:
+    """Return bottom 55% of lines — name is ALWAYS here."""
+    if not texts:
+        return []
+    return texts[max(0, int(len(texts) * 0.45)):]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STRATEGY 0 — Trigger word scan in bottom half  ★ MAIN STRATEGY ★
+#
+# Your idea: scan for lines containing MR/MRS/KUMAR/SHARMA/SINGH etc.
+# Score each matching line, return the highest-scoring one.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _extract_by_trigger_scan(texts: List[str]) -> Optional[str]:
+    """
+    Scan bottom 55% of OCR lines for trigger words.
+    Score every matching line. Return highest scorer.
+
+    This directly catches:
+        "Mr. SIDHIQUE K P"     → has MR trigger     → score 50+
+        "ALOK SINGH BHADOURIA" → has SINGH/BHADOURIA → score 30+
+        "CHITTIREDDY VISHNU VARDHAN REDDY" → has REDDY → score 20+
+    """
+    bottom = _bottom_half(texts)
+    candidates: List[Tuple[str, int]] = []
+
+    for line in bottom:
+        s = line.strip()
+        if not s or _is_watermark(s):
+            continue
+        if _has_trigger(s) and _is_valid_candidate(s):
+            score = _score_name(s)
+            if score > 0:
+                candidates.append((s, score))
+
+    if candidates:
+        candidates.sort(key=lambda x: -x[1])
+        best, best_score = candidates[0]
+        if best_score >= 20:
+            return _normalise(best)
 
     return None
 
 
-def extract_name_anchors(lines: List[str]) -> Optional[str]:
-    """Use anchor-based regex patterns to find names."""
-    full_text = "\n".join(lines)
+# ─────────────────────────────────────────────────────────────────────────────
+# STRATEGY 1 — "Please sign above" proximity
+# ─────────────────────────────────────────────────────────────────────────────
 
-    for pattern in ANCHOR_PATTERNS:
-        m = re.search(pattern, full_text, re.IGNORECASE)
-        if m:
-            name = m.group(1).strip()
-            if _is_valid_name(name):
-                return name.title()
+def _extract_by_sign_above(texts: List[str]) -> Optional[str]:
+    for i, line in enumerate(texts):
+        if re.search(r'PLEASE\s+SIGN\s+ABOVE|SIGN\s+ABOVE', line, re.IGNORECASE):
+            for j in range(i - 1, max(i - 7, -1), -1):
+                candidate = texts[j].strip()
+                if not candidate or _is_watermark(candidate):
+                    continue
+                if _is_valid_candidate(candidate):
+                    return _normalise(candidate)
+    return None
 
-    # Multi-line anchor: label on one line, name on next
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STRATEGY 2 — Anchor regex ("Name:", "A/C Holder:", "Pay to:")
+# ─────────────────────────────────────────────────────────────────────────────
+
+_ANCHOR_PATTERNS = [
+    r'PAY\s+TO\s+(?:THE\s+ORDER\s+OF\s+)?',
+    r'(?:A\s*/\s*C|ACCOUNT)\s+(?:HOLDER\s+)?(?:NAME\s*)?[:\-]?\s*',
+    r'(?:CUSTOMER|ACCOUNT\s*HOLDER|BENEFICIARY|PAYEE|REMITTER)\s*(?:NAME)?\s*[:\-]\s*',
+    r'NAME\s*[:\-]\s*',
+    r'(?:MR|MRS|MISS|MS|DR|SHRI|SMT|SRI|KM|PROF|ADV|KU)\.?\s+',
+]
+
+def _extract_by_anchor(texts: List[str]) -> Optional[str]:
+    clean_texts = [t for t in texts if not _is_watermark(t)]
+    full_text = "\n".join(clean_texts)
+    combined = '|'.join(f'(?:{p})' for p in _ANCHOR_PATTERNS)
+    pattern = (
+        r'(?:' + combined + r')'
+        r'([A-Z][A-Z\s.\-\']{3,55}?)'
+        r'(?=\n|$|\d|IFSC|BRANCH|A\/C|ACCOUNT|SIGN|VALID|RUPEES)'
+    )
+    for m in re.finditer(pattern, full_text.upper(), re.IGNORECASE):
+        raw = m.group(1).strip().rstrip('.,- ')
+        words = [w for w in raw.split()
+                 if w.upper() not in _DISQUALIFIERS and not re.search(r'\d', w)]
+        name = " ".join(words)
+        if _is_valid_candidate(name):
+            return name.title()
+
     label_re = re.compile(
         r'^(ACCOUNT\s*HOLDER|A/?C\s*(?:HOLDER|NAME)|CUSTOMER\s*NAME|'
-        r'NAME|BENEFICIARY|PAYEE|REMITTER)$',
-        re.IGNORECASE
+        r'NAME|BENEFICIARY|PAYEE|REMITTER|PAY\s*TO)$', re.IGNORECASE,
     )
-    for i, line in enumerate(lines):
-        if label_re.match(line.strip()) and i + 1 < len(lines):
-            candidate = lines[i + 1].strip()
-            if _is_valid_name(candidate):
-                return candidate.title()
-
+    for i, line in enumerate(texts):
+        if label_re.match(line.strip()) and i + 1 < len(texts):
+            candidate = texts[i + 1].strip()
+            if _is_valid_candidate(candidate):
+                return _normalise(candidate)
     return None
 
 
-def extract_name_heuristic(lines: List[str]) -> Optional[str]:
-    """
-    Fallback: look for 2–4 ALL-CAPS words that look like a person name.
-    Skips header/footer lines and junk keywords.
-    """
-    skip_re = re.compile(
-        r'BANK|BRANCH|IFSC|MICR|ACCOUNT|RUPEES|PAYABLE|SIGN|VALID|'
-        r'FLOOR|ROAD|SECTOR|INDIA|LIMITED|PRIVATE|SAVINGS|CURRENT|'
-        r'TRANSACTION|REFERENCE|PASSBOOK|CHEQUE|BALANCE|POWERED|'
-        r'RECEIPT|PAYMENT|SUCCESS|DOWNLOAD|SHARE|UPI|BHIM|PAYTM',
-        re.IGNORECASE
-    )
+# ─────────────────────────────────────────────────────────────────────────────
+# STRATEGY 3 — spaCy NER (bottom half first)
+# ─────────────────────────────────────────────────────────────────────────────
 
-    name_re = re.compile(r'^([A-Z]{2,}(?:\s+[A-Z]{2,}){1,3})$')
-
-    for i, line in enumerate(lines):
-        line = line.strip()
-
-        # Skip first 2 and last 2 lines
-        if i < 2 or i > len(lines) - 3:
+def _extract_by_spacy(texts: List[str]) -> Optional[str]:
+    if _nlp is None:
+        return None
+    seen = set()
+    for line in _bottom_half(texts) + texts:
+        s = line.strip()
+        if s in seen or not s or len(s) < 5 or re.search(r'\d{5,}', s) or _is_watermark(s):
             continue
-
-        if skip_re.search(line):
+        seen.add(s)
+        try:
+            doc = _nlp(s)
+            for ent in doc.ents:
+                if ent.label_ in ("PERSON", "ORG") and _is_valid_candidate(ent.text):
+                    return _normalise(ent.text)
+        except Exception:
             continue
-
-        m = name_re.match(line)
-        if m:
-            candidate = m.group(1)
-            if _is_valid_name(candidate):
-                return candidate.title()
-
     return None
 
 
-# ── Main public function ────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# STRATEGY 4 — HuggingFace BERT NER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _extract_by_huggingface(texts: List[str]) -> Optional[str]:
+    if _hf_ner is None:
+        return None
+    for line in _bottom_half(texts) + texts:
+        s = line.strip()
+        if not s or len(s) < 5 or re.search(r'\d{5,}', s) or _is_watermark(s):
+            continue
+        try:
+            entities = _hf_ner(s)
+            name_parts = [
+                ent["word"].replace("##", "").strip()
+                for ent in entities if ent["entity_group"] == "PER"
+            ]
+            if name_parts:
+                name = re.sub(r'\s+([.\'-])\s+', r'\1', " ".join(name_parts).strip())
+                if _is_valid_candidate(name):
+                    return _normalise(name)
+        except Exception:
+            continue
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STRATEGY 5 — NLTK NE chunker
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _extract_by_nltk(texts: List[str]) -> Optional[str]:
+    if _nltk is None:
+        return None
+    for line in _bottom_half(texts) + texts:
+        s = line.strip()
+        if not s or len(s) < 5 or re.search(r'\d{5,}', s) or _is_watermark(s):
+            continue
+        try:
+            tokens = _nltk.word_tokenize(s)
+            tagged = _nltk.pos_tag(tokens)
+            tree = _nltk.ne_chunk(tagged)
+            for subtree in tree:
+                if hasattr(subtree, "label") and subtree.label() == "PERSON":
+                    name = " ".join(w for w, _ in subtree.leaves())
+                    if _is_valid_candidate(name):
+                        return _normalise(name)
+        except Exception:
+            continue
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STRATEGY 6 — ALL-CAPS scan in bottom half (pure regex fallback)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _extract_by_caps_scan(texts: List[str]) -> Optional[str]:
+    for line in _bottom_half(texts):
+        s = line.strip()
+        if _is_watermark(s):
+            continue
+        words = s.split()
+        if (2 <= len(words) <= 5
+                and s.isupper()
+                and len(s) >= 5
+                and not re.search(r'\d', s)
+                and not _has_disqualifier(s)):
+            return s.title()
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Public API
+# ─────────────────────────────────────────────────────────────────────────────
+
+def extract_name_free(texts: List[str]) -> Optional[str]:
+    """
+    Extract account holder name from OCR lines.
+
+    Strategy order:
+        0. Trigger word scan in bottom 55%  ← MR/MRS/KUMAR/SHARMA/SINGH etc.
+        1. Sign-above proximity
+        2. Anchor regex
+        3. spaCy NER             (if installed)
+        4. HuggingFace BERT NER  (if installed)
+        5. NLTK chunker          (if installed)
+        6. ALL-CAPS scan in bottom half
+    """
+    return (
+        _extract_by_trigger_scan(texts)
+        or _extract_by_sign_above(texts)
+        or _extract_by_anchor(texts)
+        or _extract_by_spacy(texts)
+        or _extract_by_huggingface(texts)
+        or _extract_by_nltk(texts)
+        or _extract_by_caps_scan(texts)
+    )
+
 
 def extract_customer_name(
     lines: List[str],
-    raw_text: str = None
+    raw_text: str = "",
 ) -> Optional[str]:
     """
-    Extract customer / account holder name from OCR lines.
-
-    Args:
-        lines:    List of OCR text lines (plain strings)
-        raw_text: Optional joined raw text (if already available)
-
-    Returns:
-        Name as Title Case string, or None if not found.
-
-    Usage:
-        from app.name_extractor import extract_customer_name
-
-        name = extract_customer_name(ocr_lines, raw_text)
+    Drop-in replacement. Same signature as all previous versions.
     """
-    if raw_text is None:
-        raw_text = "\n".join(lines)
-
-    # 1. Anchor regex (fastest, most reliable for structured docs)
-    name = extract_name_anchors(lines)
-    if name:
-        return name
-
-    # 2. spaCy NER (handles unstructured text well)
-    name = extract_name_spacy(raw_text)
-    if name:
-        return name
-
-    # 3. ALL-CAPS heuristic (last resort)
-    name = extract_name_heuristic(lines)
-    if name:
-        return name
-
-    return None
+    return extract_name_free(lines)
